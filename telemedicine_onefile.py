@@ -1,9 +1,128 @@
 import asyncio
 import json
-import math
+import logging
 import os
-import random
 import time
+import math
+import uuid
+import random
+
+
+NGROK_AUTH_TOKEN = "3FCmLmi5UQ3yqm1ZabKSGKZSHlH_7m6GX7NkrZ3UBL3hDMncQ" 
+NGROK_STATIC_DOMAIN = "roman-front-managing.ngrok-free.dev" 
+import subprocess
+import threading
+import sys
+try:
+    import serial
+    from pyngrok import ngrok
+except ImportError:
+    print("Installing pyngrok and pyserial...")
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "pyngrok", "pyserial", "--break-system-packages"])
+    import serial
+    from pyngrok import ngrok
+
+def start_public_tunnel(port, is_https):
+    import time
+    time.sleep(2)  # Wait for uvicorn to start
+    try:
+        print("\nStarting Public Internet Tunnel...", flush=True)
+        import subprocess, os
+
+        # Kill ALL local ngrok processes (both OS-level and pyngrok-managed)
+        try:
+            ngrok.kill()  # Kills pyngrok-managed ngrok daemon
+        except Exception:
+            pass
+        try:
+            if os.name == 'nt':
+                subprocess.call(["taskkill", "/F", "/IM", "ngrok.exe"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            else:
+                subprocess.call(["pkill", "-f", "ngrok"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception:
+            pass
+        time.sleep(2)  # Wait for ngrok to fully die before reconnecting
+
+
+        local_url = f"https://127.0.0.1:{port}" if is_https else f"http://127.0.0.1:{port}"
+
+        # Open the local browser (optimized for Raspberry Pi Chromium)
+        import subprocess, sys
+        if sys.platform == 'linux':
+            try:
+                # Force Chromium to grant camera permissions and treat localhost as secure
+                subprocess.Popen([
+                    "chromium-browser",
+                    f"--unsafely-treat-insecure-origin-as-secure={local_url}",
+                    "--use-fake-ui-for-media-stream",
+                    local_url
+                ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except Exception:
+                import webbrowser
+                webbrowser.open(local_url)
+        else:
+            import webbrowser
+            webbrowser.open(local_url)
+
+        global NGROK_AUTH_TOKEN, NGROK_STATIC_DOMAIN
+
+        if globals().get("NGROK_AUTH_TOKEN"):
+            ngrok.set_auth_token(NGROK_AUTH_TOKEN)
+
+            # Kill any REMOTE sessions using this token so the Pi can claim the domain
+            try:
+                import urllib.request
+                import json as _json
+                req = urllib.request.Request(
+                    "https://api.ngrok.com/endpoints",
+                    headers={"Authorization": f"Bearer {NGROK_AUTH_TOKEN}", "Ngrok-Version": "2"}
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    endpoints = _json.loads(resp.read())
+                for ep in endpoints.get("endpoints", []):
+                    try:
+                        del_req = urllib.request.Request(
+                            f"https://api.ngrok.com/endpoints/{ep['id']}",
+                            method="DELETE",
+                            headers={"Authorization": f"Bearer {NGROK_AUTH_TOKEN}", "Ngrok-Version": "2"}
+                        )
+                        urllib.request.urlopen(del_req, timeout=5)
+                        print(f"[Ngrok] Cleared old remote session: {ep.get('public_url','?')}", flush=True)
+                    except Exception:
+                        pass
+                time.sleep(2)  # Wait for remote session to fully clear
+            except Exception as e:
+                print(f"[Ngrok] Could not clear remote sessions: {e}", flush=True)
+
+        if globals().get("NGROK_STATIC_DOMAIN"):
+            try:
+                # First try claiming domain exclusively
+                public_url = ngrok.connect(local_url, domain=NGROK_STATIC_DOMAIN).public_url
+            except Exception as e:
+                if "334" in str(e) or "already online" in str(e).lower():
+                    # Domain is taken by another device - use pooling to share it
+                    print("[Ngrok] Domain in use, enabling load-balanced pooling...", flush=True)
+                    public_url = ngrok.connect(
+                        local_url,
+                        domain=NGROK_STATIC_DOMAIN,
+                        **{"pooling-enabled": "true"}
+                    ).public_url
+                else:
+                    raise
+        else:
+            public_url = ngrok.connect(local_url).public_url
+
+        print("\n" + "="*65, flush=True)
+        print(" SUCCESS: TELEMEDICINE IS NOW LIVE ON THE INTERNET!", flush=True)
+        print("="*65, flush=True)
+        print("\n   -> SHARE THIS EXACT LINK WITH THE REMOTE DOCTOR:\n", flush=True)
+        print(f"         {public_url}\n", flush=True)
+        print("="*65, flush=True)
+    except Exception as e:
+        print(f"\nFailed to start public tunnel: {e}", flush=True)
+        print("   -> Using local access only: http://127.0.0.1:8010", flush=True)
+
+
 from typing import Dict, List, Optional
 
 from fastapi import FastAPI, HTTPException
@@ -24,9 +143,20 @@ prescriptions: Dict[str, List[dict]] = {}
 questionnaires: Dict[str, dict] = {}
 questionnaire_answers: Dict[str, List[dict]] = {}
 vitals_profile: Dict[str, str] = {}   # room → profile name
-
+waiting_room: Dict[str, List[dict]] = {} # room → [{id, name, details}]
+admitted: Dict[str, bool] = {}           # request_id → bool
 
 # ── Pydantic models ──────────────────────────────────────────────────────────
+class JoinRequest(BaseModel):
+    room: str
+    name: str
+    details: str = ""
+    is_host: bool = False
+
+class AdmitRequest(BaseModel):
+    room: str
+    req_id: str
+
 class TokenRequest(BaseModel):
     room: str
     identity: str
@@ -60,6 +190,142 @@ class SessionRequest(BaseModel):
 
 
 # ── Vitals simulation ────────────────────────────────────────────────────────
+
+from collections import deque
+import threading
+
+# =========================================================
+# HARDWARE SIGNAL PROCESSING CLASSES
+# =========================================================
+class HighPassFilter:
+    def __init__(self, alpha=0.995):
+        self.alpha = alpha
+        self.prev_raw = self.prev_out = 0.0
+    def process(self, x):
+        out = self.alpha * (self.prev_out + x - self.prev_raw)
+        self.prev_raw = x; self.prev_out = out
+        return out
+
+class LowPassFilter:
+    def __init__(self, alpha=0.15):
+        self.alpha = alpha; self.prev = 0.0
+    def process(self, x):
+        out = self.alpha * x + (1 - self.alpha) * self.prev
+        self.prev = out; return out
+
+class DCBlocker:
+    def __init__(self, alpha=0.99):
+        self.alpha = alpha
+        self.prev_raw = self.prev_out = 0.0
+    def process(self, x):
+        out = self.alpha * (self.prev_out + x - self.prev_raw)
+        self.prev_raw = x; self.prev_out = out
+        return out
+
+class RPeakDetector:
+    def __init__(self):
+        self.adaptive_threshold = 500.0
+        self.last_peak_time     = 0.0
+        self.rr_buffer          = deque(maxlen=8)
+        self.heart_rate         = 0.0
+        self._prev = self._prev2 = 0.0
+
+    def update(self, sample, timestamp):
+        self.adaptive_threshold = (self.adaptive_threshold * 7 + abs(sample)) / 8.0
+        threshold = self.adaptive_threshold * 2.0
+        peak = False
+        if (sample > threshold and sample > self._prev and self._prev > self._prev2
+                and (timestamp - self.last_peak_time) > 0.33):
+            if self.last_peak_time > 0:
+                rr_ms = (timestamp - self.last_peak_time) * 1000.0
+                if 333 < rr_ms < 2000:
+                    self.rr_buffer.append(rr_ms)
+                    if len(self.rr_buffer) >= 2:
+                        recent = list(self.rr_buffer)[-5:]
+                        self.heart_rate = 60000.0 / (sum(recent) / len(recent))
+            self.last_peak_time = timestamp
+            peak = True
+        self._prev2 = self._prev; self._prev = sample
+        return peak
+
+class RespRateDetector:
+    def __init__(self):
+        self.last_peak_time     = 0.0
+        self.resp_rate          = 0.0
+        self.adaptive_threshold = 200.0
+        self._prev = self._prev2 = 0.0
+        self.interval_buffer    = deque(maxlen=5)
+
+    def update(self, sample, timestamp):
+        self.adaptive_threshold = (self.adaptive_threshold * 15 + abs(sample)) / 16.0
+        threshold = max(self.adaptive_threshold * 1.5, 100.0)
+        if (sample > threshold and sample > self._prev and self._prev > self._prev2
+                and (timestamp - self.last_peak_time) > 2.0):
+            if self.last_peak_time > 0:
+                iv = timestamp - self.last_peak_time
+                if 2.0 < iv < 10.0:
+                    self.interval_buffer.append(iv)
+                    if len(self.interval_buffer) >= 2:
+                        self.resp_rate = 60.0 / (sum(self.interval_buffer) / len(self.interval_buffer))
+            self.last_peak_time = timestamp
+        self._prev2 = self._prev; self._prev = sample
+
+LATEST_HARDWARE_VITALS = {
+    "ecg": 0.0, "ppg": 0.0, "hr": 0, "spo2": 0, "temp": 0.0,
+    "bp_sys": 0, "bp_dia": 0, "rr": 0, "glucose": 0, "profile": "hardware"
+}
+
+def hardware_reader_thread():
+    global LATEST_HARDWARE_VITALS
+    ecg_hp = HighPassFilter(alpha=0.995)
+    ppg_lp = LowPassFilter(alpha=0.12)
+    ppg_dc = DCBlocker(alpha=0.99)
+    r_peak = RPeakDetector()
+    resp_det = RespRateDetector()
+    
+    while True:
+        try:
+            # Fallback for Windows/Mac testing if no ttyACM0 exists
+            port_name = '/dev/ttyACM0' if os.name != 'nt' else 'COM3' 
+            with serial.Serial(port_name, 115200, timeout=1) as ser:
+                print(f"[Hardware] Connected to {port_name}")
+                while True:
+                    raw = ser.readline()
+                    line = raw.decode(errors='ignore').strip()
+                    if line:
+                        parts = line.split(',')
+                        if len(parts) >= 5:
+                            now = time.time()
+                            ecg_raw = float(parts[0])
+                            bioz_raw = float(parts[1])
+                            try: spo2_val = float(parts[2].strip())
+                            except ValueError: spo2_val = 0.0
+                            ir_raw = float(parts[3])
+                            try: temp_val = float(parts[4].strip()) + 3.0
+                            except ValueError: temp_val = 0.0
+                            
+                            ecg_clean = ecg_hp.process(ecg_raw)
+                            ppg_clean = ppg_lp.process(ppg_dc.process(ir_raw))
+                            r_peak.update(ecg_clean, now)
+                            resp_det.update(bioz_raw, now)
+                            
+                            LATEST_HARDWARE_VITALS["ecg"] = round(ecg_clean, 2)
+                            LATEST_HARDWARE_VITALS["ppg"] = round(ppg_clean, 2)
+                            LATEST_HARDWARE_VITALS["hr"] = int(r_peak.heart_rate) if r_peak.heart_rate > 0 else 0
+                            LATEST_HARDWARE_VITALS["spo2"] = int(spo2_val) if spo2_val > 0 else 0
+                            LATEST_HARDWARE_VITALS["temp"] = round(temp_val, 1) if temp_val > 0 else 0.0
+                            LATEST_HARDWARE_VITALS["rr"] = int(round(resp_det.resp_rate)) if resp_det.resp_rate > 0 else 0
+                            
+        except Exception as e:
+            # If USB is unplugged, zero out vitals and wait
+            LATEST_HARDWARE_VITALS = {
+                "ecg": 0.0, "ppg": 0.0, "hr": 0, "spo2": 0, "temp": 0.0,
+                "bp_sys": 0, "bp_dia": 0, "rr": 0, "glucose": 0, "profile": "hardware_offline"
+            }
+            time.sleep(2)
+
+threading.Thread(target=hardware_reader_thread, daemon=True).start()
+
 PROFILES = {
     "normal":       {"hr": (70, 85),  "spo2": (97, 100), "temp": (36.4, 37.1), "bp_sys": (112, 124), "bp_dia": (72, 82),  "rr": (14, 18), "glucose": (80, 100)},
     "tachycardia":  {"hr": (110, 140),"spo2": (95, 99),  "temp": (36.8, 37.4), "bp_sys": (130, 150), "bp_dia": (85, 98),  "rr": (18, 24), "glucose": (85, 110)},
@@ -69,1778 +335,660 @@ PROFILES = {
 }
 
 def generate_vital_sample(t: float, room: str = "default") -> dict:
-    profile_name = vitals_profile.get(room, "normal")
-    p = PROFILES.get(profile_name, PROFILES["normal"])
-
-    # ECG waveform: baseline sinusoid + QRS spikes
-    ecg = 0.12 * math.sin(2 * math.pi * 0.9 * t) + random.uniform(-0.02, 0.02)
-    hr_mean = sum(p["hr"]) / 2
-    period = 60.0 / hr_mean
-    phase = t % period
-    if phase < 0.08:
-        ecg += 1.1 * math.exp(-((phase - 0.04) ** 2) / 0.0008)
-    elif phase < 0.15:
-        ecg -= 0.25 * math.exp(-((phase - 0.12) ** 2) / 0.0005)
-
-    # PPG waveform
-    ppg_center = sum(p["spo2"]) / 2 * 0.73 + 20
-    ppg = ppg_center + 10 * math.sin(2 * math.pi / period * t) + random.uniform(-1.0, 1.0)
-
-    return {
-        "ecg":    round(ecg, 3),
-        "ppg":    round(ppg, 2),
-        "hr":     random.randint(*p["hr"]),
-        "spo2":   random.randint(*p["spo2"]),
-        "temp":   round(random.uniform(*p["temp"]), 1),
-        "bp_sys": random.randint(*p["bp_sys"]),
-        "bp_dia": random.randint(*p["bp_dia"]),
-        "rr":     random.randint(*p["rr"]),
-        "glucose":random.randint(*p["glucose"]),
-        "profile": profile_name,
-    }
+    # Returns REAL hardware data from the background serial reader thread.
+    # If hardware is offline (USB unplugged), all values are 0.
+    return LATEST_HARDWARE_VITALS.copy()
 
 
 # ── HTML (single-file SPA) ───────────────────────────────────────────────────
 HTML = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="utf-8">
-  <title>MediConnect — Telemedicine Platform</title>
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Premium telemedicine platform with live vitals, multi-party video, and host controls.">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no"/>
+  <title>MediConnect Telemedicine</title>
   <script src="https://cdn.jsdelivr.net/npm/livekit-client/dist/livekit-client.umd.min.js"></script>
   <style>
-    /* ════════════════════════════════════════════════
-       DESIGN TOKENS
-    ════════════════════════════════════════════════ */
     :root {
-      --bg-deepest: #020912;
-      --bg-deep:    #040d1a;
-      --bg-mid:     #071426;
-      --bg-panel:   rgba(7,20,38,0.85);
-      --glass:      rgba(255,255,255,0.04);
-      --glass-border: rgba(255,255,255,0.08);
-      --accent:     #00d4ff;
-      --accent2:    #7c3aed;
-      --success:    #00e676;
-      --warning:    #ffab40;
-      --danger:     #ff5252;
-      --doctor:     #38bdf8;
-      --patient:    #fb923c;
-      --specialist: #a78bfa;
-      --text-1:     #e8f4ff;
-      --text-2:     #8fabc7;
-      --text-3:     #4a6580;
-      --radius:     14px;
-      --radius-sm:  8px;
-      --shadow:     0 8px 32px rgba(0,0,0,0.5);
+      --bg-deepest: #010409; --bg-deep: #020912;
+      --bg-panel: rgba(10,20,35,0.6); --glass-border: rgba(0,212,255,0.15);
+      --accent1: #00d4ff; --accent2: #00e676; --danger: #ff5252;
+      --text-1: #fff; --text-2: #8ab4f8; --text-3: #5f83b1;
     }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: var(--bg-deepest); color: var(--text-1); height: 100vh; display: flex; flex-direction: column; overflow: hidden; }
+    input, textarea { user-select: auto; -webkit-user-select: auto; }
 
-    /* ════════════════════════════════════════════════
-       RESET & BASE
-    ════════════════════════════════════════════════ */
-    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
-    html, body { height: 100%; overflow: hidden; }
-    body {
-      font-family: 'Inter', sans-serif;
-      background: var(--bg-deepest);
-      color: var(--text-1);
-      font-size: 14px;
-    }
-    button {
-      cursor: pointer; border: none; font-family: 'Inter', sans-serif;
-      font-size: 13px; font-weight: 600; transition: all .18s ease;
-      border-radius: var(--radius-sm);
-    }
-    input, select, textarea {
-      font-family: 'Inter', sans-serif; font-size: 13px;
-      background: rgba(255,255,255,0.06); color: var(--text-1);
-      border: 1px solid var(--glass-border); border-radius: var(--radius-sm);
-      padding: 9px 12px; outline: none; transition: border .2s;
-    }
-    input:focus, select:focus, textarea:focus {
-      border-color: var(--accent); box-shadow: 0 0 0 3px rgba(0,212,255,0.12);
-    }
-    select option { background: var(--bg-mid); }
-    ::-webkit-scrollbar { width: 5px; height: 5px; }
-    ::-webkit-scrollbar-track { background: transparent; }
-    ::-webkit-scrollbar-thumb { background: var(--text-3); border-radius: 99px; }
+    /* TOASTS */
+    #toastContainer { position: fixed; top: 8px; right: 8px; z-index: 9999; display: flex; flex-direction: column; gap: 6px; pointer-events: none; }
+    .toast { background: rgba(20,30,45,0.95); color: #fff; padding: 8px 14px; border-radius: 8px; font-size: 11px; font-weight: 500; border-left: 4px solid var(--accent1); }
+    .toast.success { border-color: var(--accent2); } .toast.danger { border-color: var(--danger); } .toast.warning { border-color: #ffab40; }
 
-    /* ════════════════════════════════════════════════
-       LANDING SCREEN
-    ════════════════════════════════════════════════ */
-    #landing {
-      position: fixed; inset: 0; z-index: 9999;
-      background: radial-gradient(ellipse at 30% 20%, rgba(0,212,255,0.12) 0%, transparent 60%),
-                  radial-gradient(ellipse at 80% 80%, rgba(124,58,237,0.15) 0%, transparent 55%),
-                  var(--bg-deepest);
-      display: flex; align-items: center; justify-content: center;
-      transition: opacity .5s ease;
-    }
-    #landing.fade-out { opacity: 0; pointer-events: none; }
-
-    .landing-card {
-      background: rgba(7,20,38,0.9);
-      border: 1px solid var(--glass-border);
-      border-radius: 24px;
-      padding: 48px 48px 40px;
-      width: 420px;
-      backdrop-filter: blur(24px);
-      box-shadow: 0 32px 80px rgba(0,0,0,0.6), 0 0 0 1px rgba(0,212,255,0.08);
-      animation: cardIn .6s cubic-bezier(.22,1,.36,1);
-    }
-    @keyframes cardIn {
-      from { opacity:0; transform: translateY(24px) scale(0.97); }
-      to   { opacity:1; transform: translateY(0) scale(1); }
-    }
-
-    .logo-wrap {
-      display: flex; align-items: center; gap: 12px; margin-bottom: 8px;
-    }
-    .logo-icon {
-      width: 48px; height: 48px; border-radius: 14px;
-      background: linear-gradient(135deg, #00d4ff, #7c3aed);
-      display: flex; align-items: center; justify-content: center;
-      font-size: 24px; box-shadow: 0 4px 20px rgba(0,212,255,0.4);
-      animation: pulse-logo 2.5s ease-in-out infinite;
-    }
-    @keyframes pulse-logo {
-      0%,100% { box-shadow: 0 4px 20px rgba(0,212,255,0.4); }
-      50%      { box-shadow: 0 4px 32px rgba(0,212,255,0.7); }
-    }
-    .logo-name { font-size: 24px; font-weight: 800; color: var(--text-1); }
-    .logo-sub  { font-size: 12px; color: var(--text-2); margin-bottom: 36px; }
-
-    .field-group { display: flex; flex-direction: column; gap: 12px; margin-bottom: 24px; }
-    .field-label { font-size: 11px; font-weight: 600; color: var(--text-2); letter-spacing: .6px; text-transform: uppercase; margin-bottom: 4px; }
-    .field-wrap  { display: flex; flex-direction: column; gap: 4px; }
-
-    .role-grid { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; }
-    .role-card {
-      border: 1.5px solid var(--glass-border);
-      border-radius: 10px; padding: 12px 8px; text-align: center;
-      cursor: pointer; transition: all .2s; background: var(--glass);
-    }
-    .role-card:hover { border-color: var(--accent); background: rgba(0,212,255,0.05); }
-    .role-card.selected { border-color: var(--accent); background: rgba(0,212,255,0.10); box-shadow: 0 0 16px rgba(0,212,255,0.2); }
-    .role-card .icon { font-size: 22px; margin-bottom: 4px; }
-    .role-card .name { font-size: 11px; font-weight: 600; color: var(--text-2); }
-    .role-card.selected .name { color: var(--accent); }
-
-    .btn-join-main {
-      width: 100%; padding: 14px; border-radius: 12px;
-      background: linear-gradient(135deg, #00d4ff, #0099cc);
-      color: #fff; font-size: 15px; font-weight: 700;
-      box-shadow: 0 4px 20px rgba(0,212,255,0.35);
-      transition: all .2s;
-    }
-    .btn-join-main:hover { transform: translateY(-1px); box-shadow: 0 8px 28px rgba(0,212,255,0.5); }
-    .btn-join-main:active { transform: translateY(0); }
-
-    .join-hint { text-align: center; margin-top: 12px; font-size: 11px; color: var(--text-3); }
-
-    /* ════════════════════════════════════════════════
-       MAIN APP LAYOUT
-    ════════════════════════════════════════════════ */
-    #app { display: none; height: 100vh; overflow: hidden; flex-direction: column; }
-    #app.visible { display: flex; }
-
-    /* Top bar */
-    .topbar {
-      background: rgba(4,13,26,0.97);
-      border-bottom: 1px solid var(--glass-border);
-      padding: 10px 20px;
-      display: flex; align-items: center; gap: 12px;
-      flex-shrink: 0; z-index: 10;
-      backdrop-filter: blur(12px);
-    }
-    .topbar-logo { display: flex; align-items: center; gap: 8px; }
-    .topbar-logo .icon { width: 32px; height: 32px; border-radius: 9px; background: linear-gradient(135deg,#00d4ff,#7c3aed); display:flex; align-items:center; justify-content:center; font-size:16px; }
-    .topbar-logo .name { font-size: 15px; font-weight: 700; color: var(--text-1); }
-    .topbar-sep { width: 1px; height: 24px; background: var(--glass-border); }
-    .room-pill { background: rgba(0,212,255,0.1); border: 1px solid rgba(0,212,255,0.25); border-radius: 20px; padding: 4px 12px; font-size: 12px; color: var(--accent); font-weight: 600; }
-    .role-pill { border-radius: 20px; padding: 4px 12px; font-size: 11px; font-weight: 700; letter-spacing: .4px; text-transform: uppercase; }
-    .role-pill.doctor     { background: rgba(56,189,248,0.15); color: var(--doctor); border: 1px solid rgba(56,189,248,0.3); }
-    .role-pill.patient    { background: rgba(251,146,60,0.15);  color: var(--patient); border: 1px solid rgba(251,146,60,0.3); }
-    .role-pill.specialist { background: rgba(167,139,250,0.15); color: var(--specialist); border: 1px solid rgba(167,139,250,0.3); }
-    .session-timer { font-size: 13px; font-weight: 600; color: var(--text-2); font-variant-numeric: tabular-nums; }
-    .rec-badge { display:flex; align-items:center; gap:5px; font-size:11px; font-weight:600; color:#ff5252; }
-    .rec-dot   { width:8px; height:8px; border-radius:50%; background:#ff5252; animation: blink 1s infinite; }
-    @keyframes blink { 0%,100%{opacity:1} 50%{opacity:.2} }
+    /* TOPBAR - compact for 480px height */
+    .topbar { height: 44px; background: var(--bg-deep); border-bottom: 1px solid var(--glass-border); display: flex; align-items: center; padding: 0 10px; gap: 8px; flex-shrink: 0; }
+    .topbar .name { font-size: 15px; font-weight: 700; color: var(--accent1); }
+    .room-pill { background: rgba(0,212,255,0.1); border: 1px solid rgba(0,212,255,0.3); color: var(--accent1); padding: 3px 8px; border-radius: 20px; font-size: 11px; font-weight: 600; }
+    .role-pill { padding: 3px 8px; border-radius: 20px; font-size: 11px; font-weight: 600; border: 1px solid; }
+    .role-pill.doctor { background: rgba(0,230,118,0.1); border-color: rgba(0,230,118,0.3); color: #00e676; }
+    .role-pill.patient { background: rgba(255,171,64,0.1); border-color: rgba(255,171,64,0.3); color: #ffab40; }
+    .session-timer { font-family: monospace; font-size: 13px; color: var(--text-2); }
     .topbar-spacer { flex: 1; }
-    .conn-quality { display:flex; align-items:center; gap:4px; font-size:11px; color:var(--text-3); }
-    .conn-bars { display:flex; align-items:flex-end; gap:2px; height:14px; }
-    .conn-bars span { width:3px; border-radius:2px; background: var(--success); transition: opacity .3s; }
-    .conn-bars span:nth-child(1) { height:4px; }
-    .conn-bars span:nth-child(2) { height:7px; }
-    .conn-bars span:nth-child(3) { height:10px; }
-    .conn-bars span:nth-child(4) { height:14px; }
+    .conn-quality { font-size: 11px; color: var(--accent2); }
 
-    /* Main body */
-    .main-body { flex:1; display:grid; grid-template-columns: 1fr 360px; overflow:hidden; }
+    /* MAIN LAYOUT */
+    .main-body { flex: 1; display: flex; overflow: hidden; }
 
-    /* ════════════════════════════════════════════════
-       TOOLBAR
-    ════════════════════════════════════════════════ */
-    .left-col { display:flex; flex-direction:column; overflow:hidden; }
-    .toolbar {
-      background: rgba(4,13,26,0.95);
-      border-bottom: 1px solid var(--glass-border);
-      padding: 10px 16px;
-      display: flex; align-items: center; gap: 8px; flex-shrink: 0;
-      flex-wrap: wrap;
-    }
-    .tb-btn {
-      display: flex; align-items: center; gap: 6px;
-      padding: 9px 14px; border-radius: 10px;
-      font-size: 12px; font-weight: 600; color: var(--text-1);
-      background: var(--glass); border: 1px solid var(--glass-border);
-    }
-    .tb-btn:hover { background: rgba(255,255,255,0.08); border-color: rgba(255,255,255,0.14); }
-    .tb-btn.active-mic  { background: rgba(0,230,118,0.12); border-color: rgba(0,230,118,0.3); color: var(--success); }
-    .tb-btn.muted-mic   { background: rgba(255,82,82,0.12);  border-color: rgba(255,82,82,0.3);  color: var(--danger); }
-    .tb-btn.active-cam  { background: rgba(0,230,118,0.12); border-color: rgba(0,230,118,0.3); color: var(--success); }
-    .tb-btn.off-cam     { background: rgba(255,82,82,0.12);  border-color: rgba(255,82,82,0.3);  color: var(--danger); }
-    .tb-btn.sharing     { background: rgba(124,58,237,0.2); border-color: rgba(124,58,237,0.4); color: #a78bfa; }
-    .tb-btn.recording   { background: rgba(255,82,82,0.15); border-color: rgba(255,82,82,0.4); color: var(--danger); }
-    .tb-leave {
-      margin-left: auto; background: rgba(255,82,82,0.15); border: 1px solid rgba(255,82,82,0.35);
-      color: var(--danger); padding: 9px 18px; border-radius: 10px; font-weight: 700; font-size: 12px;
-    }
-    .tb-leave:hover { background: rgba(255,82,82,0.3); }
-    .tb-sep { width:1px; height:28px; background: var(--glass-border); margin: 0 2px; }
-    .layout-sel { background: var(--glass); border: 1px solid var(--glass-border); color: var(--text-1); font-size: 12px; padding: 8px 10px; border-radius: 10px; }
+    /* LEFT - Charts and vitals */
+    .center-stage { flex: 1; display: flex; flex-direction: column; background: var(--bg-deepest); overflow: hidden; padding: 5px 8px; }
+    .section-title { font-size: 9px; font-weight: 700; color: var(--text-3); text-transform: uppercase; letter-spacing: 1px; margin-bottom: 3px; }
+    .vitals-canvas-wrap { width: 100%; background: #000; border: 1px solid rgba(255,255,255,0.08); border-radius: 8px; margin-bottom: 5px; position: relative; padding: 3px; }
+    .vitals-canvas-wrap canvas { width: 100%; display: block; }
+    .canvas-label { position: absolute; top: 3px; left: 8px; font-size: 9px; font-weight: bold; color: rgba(255,255,255,0.35); letter-spacing: 1px; }
+    .metrics-row { display: flex; gap: 5px; width: 100%; margin-top: 5px; }
+    .metric-card { flex: 1; background: var(--bg-panel); border: 1px solid var(--glass-border); border-radius: 10px; padding: 8px 4px; display: flex; flex-direction: column; align-items: center; }
+    .m-val { font-size: 24px; font-weight: 800; font-family: monospace; }
+    .m-unit { font-size: 8px; color: var(--text-3); margin-top: 2px; font-weight: bold; text-align: center; }
 
-    /* ════════════════════════════════════════════════
-       VIDEO GRID
-    ════════════════════════════════════════════════ */
-    .video-section { flex:1; overflow:hidden; background: var(--bg-deepest); position: relative; }
-    .grid-container {
-      width:100%; height:100%; display:grid; gap:6px; padding:10px;
-      background: #020912;
-    }
+    /* RIGHT SIDEBAR */
+    .sidebar { width: 255px; display: flex; flex-direction: column; background: var(--bg-deep); border-left: 1px solid var(--glass-border); flex-shrink: 0; overflow: hidden; }
+    .video-section { height: 170px; overflow: hidden; padding: 5px; border-bottom: 1px solid var(--glass-border); flex-shrink: 0; }
+    .grid-container { display: flex; flex-direction: column; gap: 5px; height: 100%; }
+    .participant-tile { position: relative; width: 100%; flex: 1; background: #111; border-radius: 8px; overflow: hidden; border: 1px solid var(--glass-border); cursor: pointer; }
+    .participant-tile video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; z-index: 2; }
+    .tile-avatar { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; background: rgba(20,30,45,0.9); z-index: 1; }
+    .tile-avatar .initials { width: 44px; height: 44px; border-radius: 50%; background: linear-gradient(135deg, #1e3c72, #2a5298); display: flex; align-items: center; justify-content: center; font-size: 18px; font-weight: bold; }
+    .tile-avatar .av-name { margin-top: 5px; font-size: 10px; color: #ccc; }
+    .tile-label { position: absolute; bottom: 3px; left: 3px; right: 3px; background: rgba(0,0,0,0.75); padding: 2px 6px; border-radius: 6px; font-size: 9px; z-index: 3; display: flex; justify-content: space-between; align-items: center; }
 
-    .participant-tile {
-      position: relative; border-radius: 16px; overflow: hidden;
-      background: var(--bg-mid);
-      border: 2px solid transparent;
-      transition: border-color .25s, box-shadow .25s;
-      cursor: default;
-    }
-    .participant-tile.speaking {
-      border-color: var(--success);
-      box-shadow: 0 0 0 3px rgba(0,230,118,0.25), inset 0 0 40px rgba(0,230,118,0.04);
-    }
-    .participant-tile.pinned    { border-color: var(--warning); }
-    .participant-tile video     { width:100%; height:100%; object-fit:cover; display:block; }
-    .tile-avatar {
-      width:100%; height:100%; display:flex; align-items:center; justify-content:center;
-      flex-direction: column; gap: 8px;
-    }
-    .tile-avatar .initials {
-      width: 70px; height: 70px; border-radius: 50%; font-size: 28px; font-weight: 700;
-      display: flex; align-items: center; justify-content: center;
-      background: linear-gradient(135deg, rgba(0,212,255,0.2), rgba(124,58,237,0.2));
-      border: 2px solid var(--glass-border); color: var(--text-1);
-    }
-    .tile-avatar .av-name { font-size: 12px; color: var(--text-2); font-weight: 500; }
+    /* TABS */
+    .tabs-nav { display: flex; border-bottom: 1px solid var(--glass-border); flex-shrink: 0; }
+    .tab-btn { flex: 1; background: transparent; border: none; color: var(--text-3); padding: 7px 0; font-size: 11px; font-weight: 700; cursor: pointer; border-bottom: 2px solid transparent; }
+    .tab-btn.active { color: var(--accent1); border-bottom-color: var(--accent1); }
+    .tab-pane { display: none; flex: 1; overflow-y: auto; padding: 8px; font-size: 11px; }
+    .tab-pane.active { display: flex; flex-direction: column; }
 
-    .tile-label {
-      position: absolute; bottom: 8px; left: 8px;
-      background: rgba(2,9,18,0.8); backdrop-filter: blur(8px);
-      padding: 4px 10px; border-radius: 8px;
-      font-size: 12px; font-weight: 600; display: flex; align-items: center; gap: 6px;
-      border: 1px solid rgba(255,255,255,0.07);
-    }
-    .role-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink:0; }
+    /* TOOLBAR */
+    .toolbar { display: flex; justify-content: center; gap: 8px; padding: 7px 8px; border-top: 1px solid var(--glass-border); flex-shrink: 0; }
+    .tb-btn { background: var(--bg-panel); color: #fff; border: 1px solid rgba(255,255,255,0.15); padding: 7px 12px; border-radius: 8px; font-size: 12px; font-weight: 700; cursor: pointer; }
+    .tb-leave { background: rgba(255,82,82,0.1); border-color: rgba(255,82,82,0.3); color: #ff5252; }
 
-    .tile-quality {
-      position: absolute; top: 8px; left: 8px;
-      background: rgba(2,9,18,0.75); border-radius: 6px; padding: 3px 6px;
-      display: flex; align-items: flex-end; gap: 2px; height: 22px;
-    }
-    .tile-quality span { width:3px; border-radius:2px; background: var(--success); }
-    .tile-quality span:nth-child(1){height:5px;}
-    .tile-quality span:nth-child(2){height:8px;}
-    .tile-quality span:nth-child(3){height:11px;}
-    .tile-quality span:nth-child(4){height:14px;}
+    /* LANDING */
+    #landing { position: fixed; inset: 0; background: var(--bg-deepest); display: flex; align-items: center; justify-content: center; z-index: 1000; }
+    .join-card { background: var(--bg-deep); padding: 28px; border-radius: 16px; border: 1px solid var(--glass-border); width: 90%; max-width: 380px; }
+    .rx-field { margin-bottom: 10px; }
+    .rx-field label { display: block; font-size: 10px; color: var(--text-2); margin-bottom: 4px; text-transform: uppercase; }
+    input, textarea { width: 100%; background: rgba(0,0,0,0.3); border: 1px solid rgba(255,255,255,0.1); color: #fff; padding: 9px; border-radius: 6px; font-family: inherit; font-size: 12px; outline: none; }
+    input:focus { border-color: var(--accent1); }
+    .btn-primary { width: 100%; background: var(--accent1); color: #000; font-weight: bold; padding: 11px; border-radius: 8px; border: none; cursor: pointer; font-size: 13px; }
 
-    .tile-actions {
-      position: absolute; top: 8px; right: 8px;
-      display: none; flex-direction: column; gap: 4px;
-    }
-    .participant-tile:hover .tile-actions { display: flex; }
-    .tile-btn {
-      background: rgba(2,9,18,0.85); backdrop-filter: blur(6px);
-      color: var(--text-1); border: 1px solid var(--glass-border);
-      border-radius: 7px; padding: 5px 9px; font-size: 11px; font-weight: 600;
-      cursor: pointer; transition: all .15s;
-    }
-    .tile-btn:hover { background: rgba(0,212,255,0.15); border-color: var(--accent); color: var(--accent); }
-
-    /* Status bar */
-    .statusbar {
-      background: rgba(4,13,26,0.95); border-top: 1px solid var(--glass-border);
-      padding: 6px 16px; display: flex; align-items: center; gap: 12px;
-      font-size: 11px; color: var(--text-3); flex-shrink: 0;
-      font-weight: 500;
-    }
-    .statusbar span { display:flex; align-items:center; gap:4px; }
-    .status-dot { width:6px; height:6px; border-radius:50%; background: var(--success); }
-
-    /* ════════════════════════════════════════════════
-       RIGHT PANEL
-    ════════════════════════════════════════════════ */
-    .right-col {
-      background: var(--bg-deep);
-      border-left: 1px solid var(--glass-border);
-      display: flex; flex-direction: column; overflow: hidden;
-    }
-
-    /* Tabs */
-    .panel-tabs {
-      display: grid; grid-template-columns: repeat(4, 1fr);
-      background: rgba(4,13,26,0.95);
-      border-bottom: 1px solid var(--glass-border);
-      flex-shrink: 0;
-    }
-    .tab-btn {
-      padding: 10px 4px; font-size: 10px; font-weight: 600;
-      color: var(--text-3); text-align: center; background: none;
-      border: none; border-bottom: 2px solid transparent;
-      cursor: pointer; transition: all .2s; letter-spacing: .3px;
-      display: flex; flex-direction: column; align-items: center; gap: 3px;
-    }
-    .tab-btn .tab-icon { font-size: 16px; }
-    .tab-btn:hover { color: var(--text-2); }
-    .tab-btn.active { color: var(--accent); border-bottom-color: var(--accent); }
-
-    .tab-pane { display: none; flex-direction: column; flex: 1; overflow-y: auto; }
-    .tab-pane.active { display: flex; }
-
-    .panel-body { flex: 1; overflow-y: auto; }
-    .section { padding: 14px 16px; border-bottom: 1px solid rgba(255,255,255,0.04); }
-    .section-title {
-      font-size: 11px; font-weight: 700; color: var(--text-2);
-      letter-spacing: .7px; text-transform: uppercase; margin-bottom: 12px;
-      display: flex; align-items: center; gap: 6px;
-    }
-
-    /* ── Participants tab ── */
-    .participant-row {
-      display: flex; align-items: center; gap: 8px;
-      padding: 8px 0; border-bottom: 1px solid rgba(255,255,255,0.03);
-    }
-    .participant-row:last-child { border-bottom: none; }
-    .p-avatar { width: 32px; height: 32px; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-size: 13px; font-weight: 700; flex-shrink: 0; }
-    .p-info { flex: 1; min-width: 0; }
-    .p-name-row { font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-    .p-subrole { font-size: 10px; color: var(--text-3); margin-top: 1px; }
-    .p-controls { display: flex; gap: 4px; }
-    .p-ctrl-btn { background: var(--glass); border: 1px solid var(--glass-border); color: var(--text-2); border-radius: 6px; padding: 4px 7px; font-size: 11px; }
-    .p-ctrl-btn:hover { background: rgba(255,82,82,0.12); border-color: rgba(255,82,82,0.3); color: var(--danger); }
-    .p-ctrl-btn.grant { color: var(--success); }
-    .p-ctrl-btn.grant:hover { background: rgba(0,230,118,0.12); border-color: rgba(0,230,118,0.3); }
-    .host-badge { background: rgba(0,212,255,0.12); border: 1px solid rgba(0,212,255,0.25); border-radius: 5px; padding: 2px 6px; font-size: 9px; font-weight: 700; color: var(--accent); }
-    .lock-btn { background: rgba(255,171,64,0.1); border: 1px solid rgba(255,171,64,0.25); color: var(--warning); border-radius: 8px; padding: 7px 14px; font-size: 12px; font-weight: 600; width: 100%; margin-top: 8px; }
-    .mute-all-btn { background: rgba(255,82,82,0.1); border: 1px solid rgba(255,82,82,0.25); color: var(--danger); border-radius: 8px; padding: 7px 14px; font-size: 12px; font-weight: 600; width: 100%; margin-top: 6px; }
-
-    /* ── Vitals tab ── */
-    .vitals-canvas-wrap { position: relative; margin-bottom: 8px; }
-    canvas {
-      display: block; width: 100%; border-radius: 10px;
-      background: #010609; image-rendering: pixelated;
-    }
-    .canvas-label {
-      position: absolute; top: 6px; left: 8px;
-      font-size: 9px; font-weight: 700; letter-spacing: .8px;
-      text-transform: uppercase; color: var(--text-3);
-    }
-    .metrics-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-    .metric-card {
-      background: var(--glass); border: 1px solid var(--glass-border);
-      border-radius: 12px; padding: 12px; text-align: center;
-      transition: border-color .2s;
-    }
-    .metric-card.alert { border-color: rgba(255,82,82,0.5); background: rgba(255,82,82,0.06); }
-    .metric-card .m-label { font-size: 10px; color: var(--text-3); font-weight: 600; letter-spacing: .4px; text-transform: uppercase; }
-    .metric-card .m-val   { font-size: 22px; font-weight: 800; margin: 4px 0 2px; color: var(--text-1); font-variant-numeric: tabular-nums; }
-    .metric-card .m-unit  { font-size: 10px; color: var(--text-3); }
-    .metric-card .m-trend { font-size: 10px; margin-top: 4px; font-weight: 600; }
-    .trend-ok   { color: var(--success); }
-    .trend-warn { color: var(--warning); }
-    .trend-bad  { color: var(--danger); }
-    .sparkline  { width: 100%; height: 28px; display: block; margin-top: 4px; }
-
-    .alert-banner {
-      background: rgba(255,82,82,0.12); border: 1px solid rgba(255,82,82,0.35);
-      border-radius: 10px; padding: 10px 14px;
-      display: flex; align-items: center; gap: 8px;
-      font-size: 12px; color: #ff8a80; font-weight: 600;
-      margin-bottom: 10px; display: none;
-      animation: shake .4s ease;
-    }
-    @keyframes shake {
-      0%,100%{transform:translateX(0)}25%{transform:translateX(-4px)}75%{transform:translateX(4px)}
-    }
-    .alert-banner.show { display: flex; }
-
-    .profile-selector { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 8px; }
-    .prof-btn {
-      background: var(--glass); border: 1px solid var(--glass-border);
-      border-radius: 8px; padding: 7px 6px; font-size: 10px; font-weight: 600;
-      color: var(--text-2); text-align: center; cursor: pointer; transition: all .18s;
-    }
-    .prof-btn:hover { border-color: var(--accent); color: var(--accent); }
-    .prof-btn.active { border-color: var(--accent); color: var(--accent); background: rgba(0,212,255,0.1); }
-
-    /* ── Patient Input tab ── */
-    .rx-card {
-      background: var(--glass); border: 1px solid var(--glass-border);
-      border-radius: 12px; padding: 14px; margin-bottom: 10px;
-    }
-    .rx-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
-    .rx-title { font-size: 13px; font-weight: 700; color: var(--accent); }
-    .rx-field { margin-bottom: 8px; }
-    .rx-field label { display: block; font-size: 10px; font-weight: 600; color: var(--text-3); margin-bottom: 4px; text-transform: uppercase; letter-spacing: .4px; }
-    .rx-field input, .rx-field textarea { width: 100%; }
-    .rx-field textarea { resize: vertical; min-height: 56px; }
-    .med-row { display: grid; grid-template-columns: 1fr 80px 90px; gap: 6px; margin-bottom: 6px; align-items: center; }
-    .med-row input { width: 100%; }
-    .add-med-btn { background: rgba(0,212,255,0.1); border: 1px solid rgba(0,212,255,0.25); color: var(--accent); border-radius: 8px; padding: 6px 12px; font-size: 11px; font-weight: 600; }
-    .add-med-btn:hover { background: rgba(0,212,255,0.2); }
-    .remove-med-btn { background: rgba(255,82,82,0.1); border: none; color: var(--danger); border-radius: 6px; padding: 4px 7px; font-size: 11px; }
-    .send-rx-btn {
-      width: 100%; padding: 11px; background: linear-gradient(135deg, #00d4ff, #0099cc);
-      color: #fff; border-radius: 10px; font-size: 13px; font-weight: 700;
-      box-shadow: 0 4px 16px rgba(0,212,255,0.3); margin-top: 8px;
-    }
-    .send-rx-btn:hover { transform: translateY(-1px); box-shadow: 0 6px 24px rgba(0,212,255,0.45); }
-
-    /* Received prescription (patient view) */
-    .rx-received {
-      background: rgba(0,230,118,0.05); border: 1px solid rgba(0,230,118,0.2);
-      border-radius: 12px; padding: 14px; margin-bottom: 10px;
-    }
-    .rx-received-title { font-size: 12px; font-weight: 700; color: var(--success); margin-bottom: 8px; }
-    .rx-med-item { background: rgba(0,230,118,0.04); border-radius: 8px; padding: 8px 10px; margin-bottom: 5px; font-size: 12px; }
-    .rx-med-name { font-weight: 700; color: var(--text-1); }
-    .rx-med-detail { color: var(--text-2); font-size: 11px; margin-top: 2px; }
-    .ack-btn {
-      width: 100%; padding: 10px; background: rgba(0,230,118,0.15); border: 1px solid rgba(0,230,118,0.35);
-      color: var(--success); border-radius: 10px; font-size: 13px; font-weight: 700; margin-top: 8px;
-    }
-    .ack-btn:hover { background: rgba(0,230,118,0.25); }
-
-    /* Questionnaire */
-    .q-card {
-      background: var(--glass); border: 1px solid var(--glass-border);
-      border-radius: 12px; padding: 14px; margin-bottom: 10px;
-    }
-    .q-title { font-size: 13px; font-weight: 700; color: var(--specialist); margin-bottom: 10px; }
-    .q-question { margin-bottom: 10px; }
-    .q-question label { font-size: 12px; color: var(--text-1); font-weight: 500; display: block; margin-bottom: 5px; }
-    .q-answer { width: 100%; }
-    .q-templates { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 10px; }
-    .q-tmpl-btn { background: var(--glass); border: 1px solid var(--glass-border); border-radius: 8px; padding: 6px 8px; font-size: 10px; color: var(--text-2); font-weight: 600; cursor: pointer; transition: all .18s; }
-    .q-tmpl-btn:hover { border-color: var(--specialist); color: var(--specialist); }
-    .q-item-row { display: flex; gap: 6px; margin-bottom: 6px; align-items: center; }
-    .q-item-row input { flex: 1; }
-    .submit-q-btn {
-      width: 100%; padding: 10px; background: linear-gradient(135deg, #7c3aed, #5b21b6);
-      color: #fff; border-radius: 10px; font-size: 13px; font-weight: 700;
-      box-shadow: 0 4px 16px rgba(124,58,237,0.35); margin-top: 4px;
-    }
-
-    /* ── Chat tab ── */
-    .chat-messages { flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 8px; }
-    .chat-msg {
-      max-width: 88%; padding: 8px 12px; border-radius: 12px;
-      font-size: 12px; line-height: 1.5; animation: msgIn .2s ease;
-    }
-    @keyframes msgIn { from { opacity:0; transform: translateY(6px); } to { opacity:1; transform:none; } }
-    .chat-msg.mine { align-self: flex-end; background: rgba(0,212,255,0.15); border: 1px solid rgba(0,212,255,0.25); border-radius: 12px 12px 4px 12px; }
-    .chat-msg.theirs { align-self: flex-start; background: var(--glass); border: 1px solid var(--glass-border); border-radius: 12px 12px 12px 4px; }
-    .chat-msg .msg-who { font-size: 10px; font-weight: 700; color: var(--text-3); margin-bottom: 3px; }
-    .chat-msg.mine .msg-who { color: var(--accent); }
-    .chat-msg .msg-text { color: var(--text-1); }
-    .chat-msg .msg-time { font-size: 9px; color: var(--text-3); margin-top: 3px; text-align: right; }
-    .chat-input-area {
-      padding: 12px; border-top: 1px solid var(--glass-border);
-      display: flex; gap: 8px; flex-shrink: 0;
-    }
-    .chat-input-area input { flex: 1; }
-    .chat-send-btn { background: var(--accent); color: var(--bg-deepest); border-radius: 9px; padding: 9px 14px; font-size: 12px; font-weight: 700; }
-    .chat-send-btn:hover { background: #00b8d9; }
-
-    /* ════════════════════════════════════════════════
-       ANIMATIONS & MISC
-    ════════════════════════════════════════════════ */
-    .fade-in { animation: fadeIn .3s ease; }
-    @keyframes fadeIn { from{opacity:0;transform:translateY(8px)} to{opacity:1;transform:none} }
-
-    .doctor-only   { display: none; }
-    .doctor-only.visible { display: block; }
-    .doctor-only-grid.visible { display: grid; }
-    .doctor-only-flex.visible { display: flex; }
-
-    /* Notification toast */
-    .toast-container { position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%); z-index: 99999; display: flex; flex-direction: column; gap: 8px; align-items: center; }
-    .toast {
-      background: rgba(7,20,38,0.95); border: 1px solid var(--glass-border);
-      backdrop-filter: blur(16px); border-radius: 12px; padding: 10px 20px;
-      font-size: 13px; font-weight: 600; color: var(--text-1);
-      box-shadow: var(--shadow); animation: toastIn .3s ease;
-      max-width: 340px; text-align: center;
-    }
-    @keyframes toastIn { from{opacity:0;transform:translateY(16px)} to{opacity:1;transform:none} }
-    .toast.success { border-color: rgba(0,230,118,0.4); color: var(--success); }
-    .toast.warning { border-color: rgba(255,171,64,0.4); color: var(--warning); }
-    .toast.danger  { border-color: rgba(255,82,82,0.4);  color: var(--danger); }
-
-    /* Responsive */
-    @media (max-width: 900px) {
-      .main-body { grid-template-columns: 1fr; grid-template-rows: 1fr 40vh; }
-      .right-col { border-left: none; border-top: 1px solid var(--glass-border); }
-    }
+    /* MISC */
+    .rx-card { background: var(--bg-panel); border: 1px solid var(--glass-border); border-radius: 8px; padding: 10px; }
+    .doctor-only { display: none; } .patient-only { display: none; }
+    .chat-messages { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 5px; }
+    .chat-msg { padding: 5px 9px; border-radius: 9px; max-width: 85%; font-size: 11px; line-height: 1.4; }
+    .chat-msg.mine { background: rgba(0,212,255,0.2); align-self: flex-end; }
+    .chat-msg.other { background: rgba(255,255,255,0.05); align-self: flex-start; border: 1px solid rgba(255,255,255,0.05); }
+    .chat-msg .sender { font-size: 9px; color: var(--text-3); margin-bottom: 2px; font-weight: bold; }
+    #max-video-view { display: none; position: absolute; inset: 0; background: #000; z-index: 50; flex-direction: column; }
+    #max-video-container { flex: 1; display: flex; align-items: center; justify-content: center; }
+    #max-video-container video { width: 100%; height: 100%; object-fit: contain; }
+    .close-video-btn { position: absolute; top: 8px; right: 8px; z-index: 55; background: rgba(255,82,82,0.85); color: #fff; border: none; padding: 7px 12px; border-radius: 6px; font-weight: bold; cursor: pointer; font-size: 12px; }
+    .mini-vitals { position: absolute; bottom: 8px; left: 8px; z-index: 55; background: rgba(10,20,35,0.88); padding: 8px 12px; border-radius: 10px; border: 1px solid var(--glass-border); display: flex; gap: 14px; }
+    .mini-vitals div { display: flex; flex-direction: column; align-items: center; }
+    .mini-vitals span { font-size: 8px; color: var(--text-3); }
+    .mini-vitals b { font-size: 15px; font-family: monospace; }
+    #waitingAlert { display:none; background:#ffab40; color:#000; text-align:center; padding:5px; font-weight:bold; cursor:pointer; font-size:11px; flex-shrink:0; }
   </style>
 </head>
 <body>
 
-<!-- ═══════════════════ LANDING ═══════════════════ -->
-<div id="landing">
-  <div class="landing-card">
-    <div class="logo-wrap">
-      <div class="logo-icon">🏥</div>
-      <span class="logo-name">MediConnect</span>
-    </div>
-    <div class="logo-sub">Secure Telemedicine Platform — HD Video · Live Vitals · Host Controls</div>
-
-    <div class="field-group">
-      <div class="field-wrap">
-        <div class="field-label">Session Room ID</div>
-        <input id="l-room" value="room-1" placeholder="Enter room ID…">
+  <!-- LANDING -->
+  <div id="landing">
+    <div class="join-card">
+      <div style="text-align:center; margin-bottom:18px;">
+        <div style="font-size:20px; font-weight:700; color:var(--accent1);">MediConnect</div>
+        <div style="font-size:11px; color:var(--text-3); margin-top:3px;">Secure Telemedicine Portal</div>
       </div>
-      <div class="field-wrap">
-        <div class="field-label">Your Display Name</div>
-        <input id="l-name" value="Dr. Sharma" placeholder="Full name…">
+      <div class="rx-field"><label>Full Name</label><input type="text" id="l-name" placeholder="Dr. Smith or John Doe" /></div>
+      <div class="rx-field"><label>Room Code</label><input type="text" id="l-room" value="room-1" /></div>
+      <div class="rx-field"><label>Role</label><input type="text" id="l-details" placeholder="Patient, Doctor, Caregiver..." /></div>
+      <div style="margin:8px 0; font-size:10px; color:var(--text-3); text-align:center;"><i>Prefix name with "Dr." for host controls.</i></div>
+      <button class="btn-primary" onclick="joinRoom()">Connect Securely</button>
+      <div id="wait-msg" style="display:none; text-align:center; color:#ffab40; margin-top:12px; padding:10px; background:rgba(255,171,64,0.1); border-radius:8px; border:1px solid rgba(255,171,64,0.3);">
+        <b style="font-size:13px;">Waiting for Physician...</b><br>
+        <span style="font-size:11px; color:var(--text-2);">You will be admitted shortly.</span>
       </div>
-      <div class="field-wrap">
-        <div class="field-label">Join As</div>
-        <div class="role-grid">
-          <div class="role-card selected" data-role="doctor" onclick="selectRole(this)">
-            <div class="icon">👨‍⚕️</div>
-            <div class="name">Doctor</div>
-          </div>
-          <div class="role-card" data-role="patient" onclick="selectRole(this)">
-            <div class="icon">🧑</div>
-            <div class="name">Patient</div>
-          </div>
-          <div class="role-card" data-role="specialist" onclick="selectRole(this)">
-            <div class="icon">🔬</div>
-            <div class="name">Specialist</div>
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <button class="btn-join-main" onclick="joinRoom()">🚀 Join Session</button>
-    <div class="join-hint">Your session is end-to-end encrypted via LiveKit</div>
-  </div>
-</div>
-
-<!-- ═══════════════════ MAIN APP ═══════════════════ -->
-<div id="app">
-
-  <!-- TOP BAR -->
-  <div class="topbar">
-    <div class="topbar-logo">
-      <div class="icon">🏥</div>
-      <span class="name">MediConnect</span>
-    </div>
-    <div class="topbar-sep"></div>
-    <span class="room-pill" id="roomPill">—</span>
-    <span class="role-pill" id="rolePill"></span>
-    <div class="topbar-sep"></div>
-    <span class="session-timer" id="sessionTimer">00:00</span>
-    <span id="recBadge" class="rec-badge" style="display:none"><span class="rec-dot"></span> REC</span>
-    <div class="topbar-spacer"></div>
-    <div class="conn-quality">
-      <div class="conn-bars"><span></span><span></span><span></span><span></span></div>
-      <span id="connLabel">Connected</span>
     </div>
   </div>
 
-  <!-- MAIN BODY -->
-  <div class="main-body">
+  <!-- APP -->
+  <div id="app" style="display:none; flex:1; flex-direction:column; overflow:hidden;">
+    <div id="waitingAlert" onclick="switchTab('room')">! PATIENT IN WAITING ROOM - TAP TO ADMIT</div>
 
-    <!-- LEFT: VIDEO + TOOLBAR -->
-    <div class="left-col">
-      <div class="toolbar">
-        <button class="tb-btn active-mic" id="btnMic" onclick="toggleMic()"><span>🎤</span> Mic On</button>
-        <button class="tb-btn active-cam" id="btnCam" onclick="toggleCam()"><span>📷</span> Cam On</button>
-        <div class="tb-sep"></div>
-        <button class="tb-btn" id="btnShare" onclick="toggleScreen()"><span>🖥</span> Share Screen</button>
-        <button class="tb-btn" id="btnRecord" onclick="toggleRecord()"><span>⏺</span> Record</button>
-        <div class="tb-sep"></div>
-        <select class="layout-sel" id="layoutSelect" onchange="applyLayout(this.value)">
-          <option value="auto">Auto Grid</option>
-          <option value="spotlight">Spotlight</option>
-          <option value="sidebar">Sidebar</option>
-        </select>
-        <button class="tb-leave" onclick="leaveRoom()">Leave ✕</button>
-      </div>
-
-      <div class="video-section">
-        <div id="gridContainer" class="grid-container"></div>
-      </div>
-
-      <div class="statusbar">
-        <span><span class="status-dot"></span> Live</span>
-        <span id="sbParticipants">0 Participants</span>
-        <span id="sbRoom">—</span>
-        <span id="sbStatus">Ready</span>
-      </div>
+    <!-- TOPBAR -->
+    <div class="topbar">
+      <div class="name">MediConnect</div>
+      <div class="room-pill" id="roomPill">Room: --</div>
+      <div class="role-pill" id="rolePill">Patient</div>
+      <div class="session-timer" id="sessionTimer">00:00</div>
+      <div class="topbar-spacer"></div>
+      <div class="conn-quality" id="netStatus">Connected</div>
     </div>
 
-    <!-- RIGHT: TABBED PANEL -->
-    <div class="right-col">
-      <div class="panel-tabs">
-        <button class="tab-btn active" onclick="switchTab('participants')" id="tab-participants">
-          <span class="tab-icon">👥</span>Participants
-        </button>
-        <button class="tab-btn" onclick="switchTab('vitals')" id="tab-vitals">
-          <span class="tab-icon">❤️</span>Vitals
-        </button>
-        <button class="tab-btn" onclick="switchTab('inputs')" id="tab-inputs">
-          <span class="tab-icon">📋</span>Patient&nbsp;Pad
-        </button>
-        <button class="tab-btn" onclick="switchTab('chat')" id="tab-chat">
-          <span class="tab-icon">💬</span>Chat
-        </button>
-      </div>
+    <!-- MAIN BODY -->
+    <div class="main-body">
 
-      <!-- ─── TAB: PARTICIPANTS ─── -->
-      <div class="tab-pane active" id="pane-participants">
-        <div class="section">
-          <div class="section-title">👥 In Session (<span id="pCount">0</span>)</div>
-          <div id="participantList"></div>
-        </div>
-        <!-- Doctor-only host controls -->
-        <div class="section doctor-only" id="hostControlsSection">
-          <div class="section-title">🎛️ Host Controls</div>
-          <button class="mute-all-btn" onclick="muteAll()">🔇 Mute All Participants</button>
-          <button class="lock-btn" onclick="toggleLockRoom()">🔒 Lock Room</button>
-        </div>
-      </div>
+      <!-- CENTER - Charts -->
+      <div class="center-stage">
+        <div id="vitals-view" style="display:flex; flex-direction:column; flex:1; overflow:hidden;">
 
-      <!-- ─── TAB: VITALS ─── -->
-      <div class="tab-pane" id="pane-vitals">
-        <div class="section">
-          <div id="alertBanner" class="alert-banner">
-            ⚠️ <span id="alertText">Abnormal reading detected</span>
-          </div>
-
-          <div class="section-title">📈 ECG Waveform</div>
+          <div class="section-title">ECG WAVEFORM</div>
           <div class="vitals-canvas-wrap">
-            <canvas id="ecgCanvas" width="700" height="80"></canvas>
+            <canvas id="ecgCanvas" width="600" height="88"></canvas>
             <div class="canvas-label">ECG</div>
           </div>
 
-          <div class="section-title">🫀 PPG / Pulse</div>
+          <div class="section-title">PPG / PULSE</div>
           <div class="vitals-canvas-wrap">
-            <canvas id="ppgCanvas" width="700" height="60"></canvas>
+            <canvas id="ppgCanvas" width="600" height="88"></canvas>
             <div class="canvas-label">PPG</div>
           </div>
 
-          <div class="metrics-grid" style="margin-top:10px">
-            <div class="metric-card" id="mc-hr">
-              <div class="m-label">Heart Rate</div>
-              <div class="m-val" id="vHR">--</div>
-              <div class="m-unit">bpm</div>
-              <div class="m-trend" id="tHR">—</div>
-              <canvas class="sparkline" id="spHR" width="120" height="28"></canvas>
+          <div class="metrics-row">
+            <div class="metric-card">
+              <div class="m-val" id="vHR" style="color:#00e676">--</div>
+              <div class="m-unit">Heart Rate<br>(bpm)</div>
             </div>
-            <div class="metric-card" id="mc-spo2">
-              <div class="m-label">SpO₂</div>
-              <div class="m-val" id="vSpO2">--</div>
-              <div class="m-unit">%</div>
-              <div class="m-trend" id="tSpO2">—</div>
-              <canvas class="sparkline" id="spSpO2" width="120" height="28"></canvas>
+            <div class="metric-card">
+              <div class="m-val" id="vRR" style="color:#00d4ff">--</div>
+              <div class="m-unit">Resp Rate<br>(br/min)</div>
             </div>
-            <div class="metric-card" id="mc-temp">
-              <div class="m-label">Temperature</div>
-              <div class="m-val" id="vTemp">--</div>
-              <div class="m-unit">°C</div>
-              <div class="m-trend" id="tTemp">—</div>
+            <div class="metric-card">
+              <div class="m-val" id="vSPO2" style="color:#ffab40">--</div>
+              <div class="m-unit">SpO2<br>(%)</div>
             </div>
-            <div class="metric-card" id="mc-bp">
-              <div class="m-label">Blood Pressure</div>
-              <div class="m-val" id="vBP">--</div>
-              <div class="m-unit">mmHg</div>
-              <div class="m-trend" id="tBP">—</div>
-            </div>
-            <div class="metric-card" id="mc-rr">
-              <div class="m-label">Resp. Rate</div>
-              <div class="m-val" id="vRR">--</div>
-              <div class="m-unit">br/min</div>
-              <div class="m-trend" id="tRR">—</div>
-            </div>
-            <div class="metric-card" id="mc-glucose">
-              <div class="m-label">Glucose</div>
-              <div class="m-val" id="vGlucose">--</div>
-              <div class="m-unit">mg/dL</div>
-              <div class="m-trend" id="tGlucose">—</div>
+            <div class="metric-card">
+              <div class="m-val" id="vTEMP" style="color:#ff5252; font-size:18px;">--</div>
+              <div class="m-unit">Temp<br>(F)</div>
             </div>
           </div>
+        </div>
 
-          <!-- Doctor-only: patient profile selector -->
-          <div class="doctor-only" id="profileSection" style="margin-top:14px">
-            <div class="section-title" style="margin-bottom:6px">🩺 Simulate Patient Condition</div>
-            <div class="profile-selector doctor-only-grid">
-              <button class="prof-btn active" onclick="setProfile('normal')">✅ Normal</button>
-              <button class="prof-btn" onclick="setProfile('tachycardia')">💓 Tachycardia</button>
-              <button class="prof-btn" onclick="setProfile('bradycardia')">🐢 Bradycardia</button>
-              <button class="prof-btn" onclick="setProfile('hypoxic')">💨 Hypoxic</button>
-              <button class="prof-btn" onclick="setProfile('hypertensive')" style="grid-column:1/-1">📈 Hypertensive</button>
-            </div>
+        <!-- Maximized video overlay -->
+        <div id="max-video-view">
+          <button class="close-video-btn" onclick="unpinVideo()">Close X</button>
+          <div id="max-video-container"></div>
+          <div class="mini-vitals">
+            <div><span>HR</span><b id="mini-hr" style="color:#00e676">--</b></div>
+            <div><span>RR</span><b id="mini-rr" style="color:#00d4ff">--</b></div>
+            <div><span>SpO2</span><b id="mini-spo2" style="color:#ffab40">--</b></div>
           </div>
         </div>
       </div>
 
-      <!-- ─── TAB: PATIENT INPUT PAD ─── -->
-      <div class="tab-pane" id="pane-inputs">
-        <div class="section">
+      <!-- RIGHT SIDEBAR -->
+      <div class="sidebar">
 
-          <!-- DOCTOR VIEW: Write Prescription -->
-          <div class="doctor-only" id="rxWriteSection">
-            <div class="section-title">💊 Prescription Pad</div>
+        <!-- Video grid -->
+        <div class="video-section">
+          <div class="grid-container" id="gridContainer"></div>
+        </div>
+
+        <!-- Tabs -->
+        <div class="tabs-nav">
+          <button class="tab-btn active" onclick="switchTab('room')" id="tab-room">ROOM</button>
+          <button class="tab-btn" onclick="switchTab('pad')" id="tab-pad">PAD</button>
+          <button class="tab-btn" onclick="switchTab('chat')" id="tab-chat">CHAT</button>
+        </div>
+
+        <!-- Tab: Room -->
+        <div class="tab-pane active" id="pane-room">
+          <div class="doctor-only" style="margin-bottom:8px; background:rgba(255,171,64,0.1); border:1px solid rgba(255,171,64,0.3); border-radius:8px; padding:8px;">
+            <div style="font-weight:700; color:#ffab40; margin-bottom:5px; font-size:10px;">WAITING ROOM</div>
+            <div id="waitingList" style="color:var(--text-3);">No one waiting.</div>
+          </div>
+          <div style="font-weight:700; color:var(--text-3); margin-bottom:5px; font-size:10px;">IN SESSION (<span id="pCount">0</span>)</div>
+          <div id="participantList"></div>
+        </div>
+
+        <!-- Tab: Pad -->
+        <div class="tab-pane" id="pane-pad">
+          <div class="doctor-only">
+            <div style="font-weight:700; margin-bottom:7px; font-size:10px;">PRESCRIPTION PAD</div>
             <div class="rx-card">
-              <div class="rx-field">
-                <label>Patient Name</label>
-                <input id="rxPatient" placeholder="Patient full name…">
-              </div>
-              <div class="rx-field">
-                <label>Date</label>
-                <input id="rxDate" type="date">
-              </div>
-              <div class="rx-field">
-                <label>Medications</label>
-                <div id="medList"></div>
-                <button class="add-med-btn" onclick="addMedRow()" style="margin-top:4px">+ Add Medication</button>
-              </div>
-              <div class="rx-field">
-                <label>Instructions & Notes</label>
-                <textarea id="rxInstructions" placeholder="General instructions for patient…"></textarea>
-              </div>
-              <button class="send-rx-btn" onclick="sendPrescription()">📤 Send Prescription to Patient</button>
-            </div>
-
-            <!-- Questionnaire builder -->
-            <div class="section-title" style="margin-top:6px">📝 Send Questionnaire</div>
-            <div class="q-card">
-              <div class="q-title">Symptom Questionnaire</div>
-              <div class="q-templates">
-                <button class="q-tmpl-btn" onclick="loadQTemplate('general')">General Checkup</button>
-                <button class="q-tmpl-btn" onclick="loadQTemplate('cardiac')">Cardiac</button>
-                <button class="q-tmpl-btn" onclick="loadQTemplate('respiratory')">Respiratory</button>
-                <button class="q-tmpl-btn" onclick="loadQTemplate('diabetes')">Diabetes</button>
-              </div>
-              <div id="qBuilderList"></div>
-              <button class="add-med-btn" onclick="addQRow()" style="margin-top:4px">+ Add Question</button>
-              <button class="submit-q-btn" onclick="sendQuestionnaire()">📨 Send Questionnaire</button>
+              <div class="rx-field"><label>Patient Name</label><input id="rxPatient"></div>
+              <div class="rx-field"><label>Date</label><input id="rxDate" type="date"></div>
+              <div class="rx-field"><label>Medications</label><div id="medList"></div><button class="tb-btn" onclick="addMedRow()" style="margin-top:4px; font-size:10px; padding:5px 8px;">+ Add</button></div>
+              <div class="rx-field"><label>Instructions</label><textarea id="rxInstructions" rows="2"></textarea></div>
+              <button class="btn-primary" onclick="sendPrescription()" style="font-size:11px; padding:9px;">Send Prescription</button>
             </div>
           </div>
-
-          <!-- PATIENT / SPECIALIST VIEW: Read Prescription + Answer Questionnaire -->
-          <div id="rxReadSection" style="display:none">
-            <div class="section-title">💊 Your Prescription</div>
-            <div id="rxDisplay">
-              <div style="color:var(--text-3);font-size:12px;text-align:center;padding:20px">Waiting for doctor to send prescription…</div>
-            </div>
-
-            <div class="section-title" style="margin-top:10px">📝 Questionnaire</div>
-            <div id="qDisplay">
-              <div style="color:var(--text-3);font-size:12px;text-align:center;padding:12px">Waiting for questionnaire…</div>
-            </div>
+          <div class="patient-only">
+            <div style="font-weight:700; margin-bottom:7px; font-size:10px;">MY PRESCRIPTIONS</div>
+            <div id="patientRxList" class="rx-card"><div style="color:var(--text-3);">No prescriptions received.</div></div>
           </div>
         </div>
-      </div>
 
-      <!-- ─── TAB: CHAT ─── -->
-      <div class="tab-pane" id="pane-chat" style="display:none; flex-direction:column;">
-        <div class="chat-messages" id="chatMessages"></div>
-        <div class="chat-input-area">
-          <input id="chatInput" placeholder="Type a message… (Enter to send)" onkeydown="if(event.key==='Enter')sendChat()">
-          <button class="chat-send-btn" onclick="sendChat()">➤</button>
+        <!-- Tab: Chat -->
+        <div class="tab-pane" id="pane-chat" style="padding:0; display:none; flex-direction:column;">
+          <div class="chat-messages" id="chatMessages" style="padding:8px; flex:1;"></div>
+          <div style="display:flex; gap:6px; padding:7px; border-top:1px solid var(--glass-border);">
+            <input type="text" id="chatInput" placeholder="Message..." onkeypress="if(event.key==='Enter')sendChat()" style="flex:1; font-size:11px; padding:7px;">
+            <button class="btn-primary" style="width:auto; padding:0 10px; font-size:12px;" onclick="sendChat()">Send</button>
+          </div>
         </div>
+
+        <!-- Toolbar - no emojis, Pi-friendly -->
+        <div class="toolbar">
+          <button class="tb-btn" id="btnMic" onclick="toggleMic()" style="color:#00e676; border-color:#00e676; font-size:12px;">MIC ON</button>
+          <button class="tb-btn" id="btnCam" onclick="toggleCam()" style="color:#00e676; border-color:#00e676; font-size:12px;">CAM ON</button>
+          <button class="tb-btn tb-leave" onclick="leaveRoom()" style="font-size:12px;">LEAVE</button>
+        </div>
+
       </div>
+    </div>
+  </div>
 
-    </div><!-- /right-col -->
-  </div><!-- /main-body -->
-</div><!-- /app -->
+  <div id="toastContainer"></div>
+  <div id="audioElements" style="display:none"></div>
 
-<!-- TOAST CONTAINER -->
-<div class="toast-container" id="toastContainer"></div>
+  <script>
+    // STATE
+    let room = null, joining = false;
+    let myIdentity = "", myRoomName = "", myRole = "patient";
+    let micEnabled = false, camEnabled = false;
+    let sessionTimerInterval = null, sessionStart = null;
+    let participants = new Map();
+    let vitalsESS = null, pinnedId = null;
+    let chatUnread = 0, activeTab = "room";
+    let lastReceivedRx = null, waitingRoomInterval = null;
+    const ROLE_COLORS = { doctor: "#00e676", patient: "#ffab40" };
 
-<script>
-// ══════════════════════════════════════════════════════════
-//  STATE
-// ══════════════════════════════════════════════════════════
-let room       = null;
-let joining    = false;
-let micEnabled = true;
-let camEnabled = true;
-let screenSharing = false;
-let recording  = false;
-let pinnedId   = null;
-let myIdentity = "";
-let myRole     = "";
-let myRoomName = "";
-let roomLocked = false;
-let sessionStart = null;
-let sessionTimerInterval = null;
-let currentProfile = "normal";
-let chatUnread = 0;
-let activeTab  = "participants";
-
-const participants = new Map();  // identity → { role, audioEl }
-
-// Vitals history
-let ecgData    = Array(280).fill(0);
-let ppgData    = Array(280).fill(70);
-let hrHistory  = Array(20).fill(null);
-let spo2History= Array(20).fill(null);
-let lastVitals = {};
-
-const ROLE_COLORS = { doctor:"#38bdf8", patient:"#fb923c", specialist:"#a78bfa" };
-const ROLE_BG     = { doctor:"rgba(56,189,248,0.12)", patient:"rgba(251,146,60,0.12)", specialist:"rgba(167,139,250,0.12)" };
-
-// Canvas refs
-const ecgCanvas = document.getElementById("ecgCanvas");
-const ppgCanvas = document.getElementById("ppgCanvas");
-const ecgCtx    = ecgCanvas.getContext("2d");
-const ppgCtx    = ppgCanvas.getContext("2d");
-
-// Audio context for alerts
-let audioCtx = null;
-function getAudioCtx() { if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)(); return audioCtx; }
-function playAlert() {
-  try {
-    const ctx = getAudioCtx();
-    const osc = ctx.createOscillator(); const gain = ctx.createGain();
-    osc.connect(gain); gain.connect(ctx.destination);
-    osc.frequency.setValueAtTime(880, ctx.currentTime);
-    osc.frequency.setValueAtTime(660, ctx.currentTime + 0.15);
-    gain.gain.setValueAtTime(0.12, ctx.currentTime);
-    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.4);
-    osc.start(ctx.currentTime); osc.stop(ctx.currentTime + 0.4);
-  } catch(e) {}
-}
-
-// ══════════════════════════════════════════════════════════
-//  LANDING
-// ══════════════════════════════════════════════════════════
-function selectRole(el) {
-  document.querySelectorAll(".role-card").forEach(c => c.classList.remove("selected"));
-  el.classList.add("selected");
-}
-
-// ══════════════════════════════════════════════════════════
-//  TABS
-// ══════════════════════════════════════════════════════════
-function switchTab(name) {
-  activeTab = name;
-  document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
-  document.querySelectorAll(".tab-pane").forEach(p => p.classList.remove("active"));
-  document.getElementById("tab-" + name).classList.add("active");
-  const pane = document.getElementById("pane-" + name);
-  pane.classList.add("active");
-  if (name === "chat") { chatUnread = 0; updateTabLabel("chat","💬","Chat"); }
-  // fix display for chat pane
-  if (name === "chat") { pane.style.display = "flex"; } else { pane.style.display = ""; }
-}
-function updateTabLabel(tab, icon, label, badge) {
-  const btn = document.getElementById("tab-" + tab);
-  btn.innerHTML = `<span class="tab-icon">${icon}</span>${label}${badge ? `<span style="background:var(--danger);border-radius:9px;padding:1px 5px;font-size:9px;margin-left:3px;color:#fff">${badge}</span>` : ""}`;
-}
-
-// ══════════════════════════════════════════════════════════
-//  TOASTS
-// ══════════════════════════════════════════════════════════
-function toast(msg, type="info", duration=3500) {
-  const c = document.getElementById("toastContainer");
-  const t = document.createElement("div");
-  t.className = `toast ${type}`;
-  t.textContent = msg;
-  c.appendChild(t);
-  setTimeout(() => { t.style.opacity = "0"; t.style.transition = "opacity .4s"; setTimeout(() => t.remove(), 400); }, duration);
-}
-
-// ══════════════════════════════════════════════════════════
-//  PARTICIPANT TILES
-// ══════════════════════════════════════════════════════════
-function createTile(identity, role, isLocal) {
-  const tile = document.createElement("div");
-  tile.className = "participant-tile fade-in";
-  tile.id = "tile-" + identity;
-  tile.dataset.identity = identity;
-
-  // Avatar
-  const av = document.createElement("div");
-  av.className = "tile-avatar";
-  const initDiv = document.createElement("div");
-  initDiv.className = "initials";
-  initDiv.style.background = `linear-gradient(135deg, ${ROLE_BG[role]||"rgba(0,212,255,0.1)"}, rgba(124,58,237,0.15))`;
-  initDiv.textContent = (identity.charAt(0) || "?").toUpperCase();
-  const nameDiv = document.createElement("div");
-  nameDiv.className = "av-name";
-  nameDiv.textContent = identity + (isLocal ? " (You)" : "");
-  av.appendChild(initDiv); av.appendChild(nameDiv);
-  tile.appendChild(av);
-
-  // Signal quality indicator
-  const qual = document.createElement("div");
-  qual.className = "tile-quality";
-  for (let i = 0; i < 4; i++) { const s = document.createElement("span"); qual.appendChild(s); }
-  tile.appendChild(qual);
-
-  // Label
-  const label = document.createElement("div");
-  label.className = "tile-label";
-  const dot = document.createElement("span");
-  dot.className = "role-dot";
-  dot.style.background = ROLE_COLORS[role] || "#64748b";
-  label.appendChild(dot);
-  label.appendChild(document.createTextNode(` ${identity}${isLocal?" (You)":""}  `));
-  const rb = document.createElement("span");
-  rb.style.cssText = `font-size:9px;font-weight:700;color:${ROLE_COLORS[role]||"#64748b"};text-transform:uppercase;letter-spacing:.4px;`;
-  rb.textContent = role;
-  label.appendChild(rb);
-  tile.appendChild(label);
-
-  // Tile actions (hover)
-  if (!isLocal || myRole === "doctor") {
-    const acts = document.createElement("div");
-    acts.className = "tile-actions";
-    if (!isLocal) {
-      acts.innerHTML = `
-        <button class="tile-btn" onclick="pinParticipant('${identity}')">📌 Pin</button>
-        <button class="tile-btn" onclick="muteRemoteAudio('${identity}')">🔇 Mute</button>
-        ${myRole === "doctor" ? `<button class="tile-btn" onclick="grantShare('${identity}')">🖥 Grant Share</button>` : ""}
-        ${myRole === "doctor" ? `<button class="tile-btn" onclick="kickParticipant('${identity}')" style="color:var(--danger)">✕ Remove</button>` : ""}
-      `;
-    }
-    tile.appendChild(acts);
-  }
-
-  return tile;
-}
-
-function addParticipantTile(identity, role, isLocal) {
-  const grid = document.getElementById("gridContainer");
-  if (document.getElementById("tile-" + identity)) return;
-  const tile = createTile(identity, role, isLocal);
-  grid.appendChild(tile);
-  participants.set(identity, { role, audioEl: null });
-  updateGrid(); updateParticipantList();
-}
-
-function removeTile(identity) {
-  const tile = document.getElementById("tile-" + identity);
-  if (tile) { tile.style.opacity="0"; tile.style.transform="scale(0.9)"; tile.style.transition="all .3s"; setTimeout(()=>tile.remove(),300); }
-  const info = participants.get(identity);
-  if (info?.audioEl) info.audioEl.remove();
-  participants.delete(identity);
-  updateGrid(); updateParticipantList();
-}
-
-function attachVideoToTile(identity, track) {
-  const tile = document.getElementById("tile-" + identity);
-  if (!tile) return;
-  tile.querySelectorAll("video").forEach(v=>v.remove());
-  const v = track.attach();
-  v.autoplay = true; v.playsInline = true;
-  if (identity === myIdentity) v.muted = true;
-  v.style.cssText = "width:100%;height:100%;object-fit:cover;display:block;border-radius:14px;";
-  tile.insertBefore(v, tile.firstChild);
-}
-function detachVideoFromTile(identity) {
-  const tile = document.getElementById("tile-" + identity);
-  if (tile) tile.querySelectorAll("video").forEach(v=>v.remove());
-}
-
-// ══════════════════════════════════════════════════════════
-//  GRID LAYOUT
-// ══════════════════════════════════════════════════════════
-function updateGrid() {
-  applyLayout(document.getElementById("layoutSelect").value);
-  document.getElementById("sbParticipants").textContent = participants.size + " Participant" + (participants.size!==1?"s":"");
-}
-
-function applyLayout(mode) {
-  const grid = document.getElementById("gridContainer");
-  const n = Math.max(participants.size, 1);
-  const tiles = [...grid.querySelectorAll(".participant-tile")];
-
-  if (mode === "auto") {
-    const cols = n<=1?1:n<=4?2:n<=9?3:4;
-    grid.style.gridTemplateColumns = `repeat(${cols},1fr)`;
-    grid.style.gridTemplateRows    = "";
-    tiles.forEach(t => { t.style.gridColumn=""; t.style.gridRow=""; t.style.height=""; });
-  } else if (mode === "spotlight") {
-    const pinned = pinnedId ? grid.querySelector("#tile-"+pinnedId) : tiles[0];
-    const rest   = tiles.filter(t => t !== pinned);
-    const rCount = Math.max(rest.length, 1);
-    grid.style.gridTemplateColumns = `repeat(${rCount},1fr)`;
-    grid.style.gridTemplateRows    = "1fr 130px";
-    if (pinned) { pinned.style.gridColumn=`1/-1`; pinned.style.gridRow="1"; pinned.style.height=""; }
-    rest.forEach(t => { t.style.gridRow="2"; t.style.height="130px"; });
-  } else if (mode === "sidebar") {
-    grid.style.gridTemplateColumns = `2fr repeat(${Math.max(n-1,1)},1fr)`;
-    grid.style.gridTemplateRows    = "";
-    tiles.forEach((t,i) => { t.style.gridColumn=""; t.style.gridRow=""; t.style.height=""; });
-  }
-}
-
-// ══════════════════════════════════════════════════════════
-//  PARTICIPANT LIST (right panel)
-// ══════════════════════════════════════════════════════════
-function updateParticipantList() {
-  const list = document.getElementById("participantList");
-  document.getElementById("pCount").textContent = participants.size;
-  list.innerHTML = "";
-
-  participants.forEach((info, identity) => {
-    const row = document.createElement("div");
-    row.className = "participant-row";
-    const color = ROLE_COLORS[info.role] || "#64748b";
-    const isHost = identity === myIdentity && myRole === "doctor";
-    const isMe   = identity === myIdentity;
-
-    const avDiv = document.createElement("div");
-    avDiv.className = "p-avatar";
-    avDiv.style.cssText = `background:${ROLE_BG[info.role]||"rgba(255,255,255,0.05)"};color:${color};border:1px solid ${color}33;`;
-    avDiv.textContent = (identity.charAt(0)||"?").toUpperCase();
-
-    const infoDiv = document.createElement("div");
-    infoDiv.className = "p-info";
-    infoDiv.innerHTML = `<div class="p-name-row">${identity}${isMe?" (You)":""} ${isHost?'<span class="host-badge">HOST</span>':""}</div>
-                         <div class="p-subrole">${info.role}</div>`;
-
-    row.appendChild(avDiv);
-    row.appendChild(infoDiv);
-
-    // Host controls (doctor sees controls for remote participants)
-    if (myRole === "doctor" && !isMe) {
-      const ctrls = document.createElement("div");
-      ctrls.className = "p-controls";
-      ctrls.innerHTML = `
-        <button class="p-ctrl-btn" title="Mute audio" onclick="muteRemoteAudio('${identity}')">🔇</button>
-        <button class="p-ctrl-btn grant" title="Grant screen share" onclick="grantShare('${identity}')">🖥</button>
-        <button class="p-ctrl-btn" title="Remove from room" onclick="kickParticipant('${identity}')">✕</button>`;
-      row.appendChild(ctrls);
+    // TABS
+    function switchTab(name) {
+      activeTab = name;
+      document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
+      document.querySelectorAll(".tab-pane").forEach(p => { p.classList.remove("active"); p.style.display="none"; });
+      document.getElementById("tab-" + name).classList.add("active");
+      const pane = document.getElementById("pane-" + name);
+      pane.classList.add("active");
+      pane.style.display = name === "chat" ? "flex" : "block";
+      if (name === "chat") { chatUnread = 0; document.getElementById("tab-chat").textContent = "CHAT"; }
     }
 
-    list.appendChild(row);
-  });
-}
-
-// ══════════════════════════════════════════════════════════
-//  HOST CONTROL ACTIONS
-// ══════════════════════════════════════════════════════════
-function muteRemoteAudio(identity) {
-  const info = participants.get(identity);
-  if (info?.audioEl) {
-    info.audioEl.muted = !info.audioEl.muted;
-    toast(`${info.audioEl.muted ? "Muted":"Unmuted"} audio from ${identity}`, info.audioEl.muted?"warning":"success");
-  } else {
-    toast(`Sending mute signal to ${identity}`, "warning");
-    broadcastData({ type:"host_cmd", cmd:"mute", target: identity });
-  }
-}
-
-function kickParticipant(identity) {
-  toast(`Removing ${identity} from session…`, "danger");
-  broadcastData({ type:"host_cmd", cmd:"kick", target: identity });
-}
-
-function grantShare(identity) {
-  toast(`✅ Screen share granted to ${identity}`, "success");
-  broadcastData({ type:"host_cmd", cmd:"grant_share", target: identity });
-}
-
-function muteAll() {
-  participants.forEach((info, identity) => {
-    if (identity !== myIdentity && info.audioEl) info.audioEl.muted = true;
-  });
-  broadcastData({ type:"host_cmd", cmd:"mute_all" });
-  toast("🔇 All participants muted", "warning");
-}
-
-function toggleLockRoom() {
-  roomLocked = !roomLocked;
-  toast(roomLocked ? "🔒 Room locked — no new participants" : "🔓 Room unlocked", roomLocked ? "warning" : "success");
-  broadcastData({ type:"host_cmd", cmd: roomLocked ? "lock" : "unlock" });
-}
-
-function pinParticipant(identity) {
-  const prev = document.getElementById("tile-" + pinnedId);
-  if (prev) prev.classList.remove("pinned");
-  pinnedId = (pinnedId === identity) ? null : identity;
-  const tile = document.getElementById("tile-" + pinnedId);
-  if (tile) tile.classList.add("pinned");
-  document.getElementById("layoutSelect").value = pinnedId ? "spotlight" : "auto";
-  updateGrid();
-  toast(pinnedId ? `📌 Pinned ${identity}` : "Unpinned", "info");
-}
-
-// ══════════════════════════════════════════════════════════
-//  ACTIVE SPEAKERS
-// ══════════════════════════════════════════════════════════
-function highlightSpeakers(speakers) {
-  document.querySelectorAll(".participant-tile").forEach(t => t.classList.remove("speaking"));
-  speakers.forEach(p => {
-    const tile = document.getElementById("tile-" + p.identity);
-    if (tile) tile.classList.add("speaking");
-  });
-}
-
-// ══════════════════════════════════════════════════════════
-//  JOIN / LEAVE
-// ══════════════════════════════════════════════════════════
-async function joinRoom() {
-  if (joining || room) { toast("Already connected.", "warning"); return; }
-  if (typeof LivekitClient === "undefined") { toast("LiveKit SDK not loaded.", "danger"); return; }
-
-  joining    = true;
-  myIdentity = document.getElementById("l-name").value.trim() || ("user-" + Math.random().toString(36).slice(2,6));
-  myRoomName = document.getElementById("l-room").value.trim() || "room-1";
-  myRole     = document.querySelector(".role-card.selected")?.dataset.role || "patient";
-
-  // Transition to app
-  const landing = document.getElementById("landing");
-  landing.classList.add("fade-out");
-  setTimeout(() => { landing.style.display="none"; }, 500);
-  const app = document.getElementById("app");
-  app.classList.add("visible");
-
-  // Configure UI for role
-  configureRoleUI();
-
-  // Update top bar
-  document.getElementById("roomPill").textContent = "Room: " + myRoomName;
-  document.getElementById("sbRoom").textContent   = myRoomName;
-  const rp = document.getElementById("rolePill");
-  rp.className = `role-pill ${myRole}`;
-  rp.textContent = myRole;
-
-  // Set today's date in prescription pad
-  document.getElementById("rxDate").valueAsDate = new Date();
-  addMedRow();
-  addQRow();
-
-  // Fetch token
-  let data;
-  try {
-    const res = await fetch("/token", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ room: myRoomName, identity: myIdentity, role: myRole })
-    });
-    data = await res.json();
-    if (!res.ok) throw new Error(data.error || res.statusText);
-  } catch (e) {
-    toast("Token error: " + e.message, "danger");
-    joining = false; return;
-  }
-
-  room = new LivekitClient.Room({
-    adaptiveStream: true,
-    dynacast: true,
-    videoCaptureDefaults: { resolution: LivekitClient.VideoPresets.h720.resolution },
-  });
-
-  // Events
-  room.on(LivekitClient.RoomEvent.ParticipantConnected, (p) => {
-    const role = tryParseRole(p.metadata);
-    addParticipantTile(p.identity, role, false);
-    toast(`✅ ${p.identity} joined as ${role}`, "success");
-    p.trackPublications.forEach(pub => { if (pub.track) onTrackSubscribed(pub.track, pub, p); });
-  });
-
-  room.on(LivekitClient.RoomEvent.ParticipantDisconnected, (p) => {
-    removeTile(p.identity);
-    toast(`${p.identity} left the session`, "warning");
-  });
-
-  room.on(LivekitClient.RoomEvent.TrackSubscribed, onTrackSubscribed);
-  room.on(LivekitClient.RoomEvent.TrackUnsubscribed, onTrackUnsubscribed);
-  room.on(LivekitClient.RoomEvent.ActiveSpeakersChanged, highlightSpeakers);
-
-  room.on(LivekitClient.RoomEvent.DataReceived, (payload, participant) => {
-    try {
-      const msg = JSON.parse(new TextDecoder().decode(payload));
-      handleDataMessage(msg, participant?.identity || "?");
-    } catch(e) {}
-  });
-
-  room.on(LivekitClient.RoomEvent.Disconnected, () => {
-    toast("Disconnected from room", "danger");
-    cleanupRoom();
-  });
-
-  // Connect
-  await room.connect(data.url, data.token);
-  toast(`🔗 Connected to ${myRoomName}`, "success");
-
-  addParticipantTile(myIdentity, myRole, true);
-
-  await room.localParticipant.setCameraEnabled(true);
-  await room.localParticipant.setMicrophoneEnabled(true);
-  micEnabled = true; camEnabled = true;
-  syncControls();
-
-  room.localParticipant.videoTrackPublications.forEach(pub => {
-    if (pub.track) attachVideoToTile(myIdentity, pub.track);
-  });
-
-  room.remoteParticipants.forEach((p) => {
-    const role = tryParseRole(p.metadata);
-    addParticipantTile(p.identity, role, false);
-    p.trackPublications.forEach(pub => {
-      if (pub.track && pub.isSubscribed) onTrackSubscribed(pub.track, pub, p);
-    });
-  });
-
-  joining = false;
-
-  // Start session timer
-  sessionStart = Date.now();
-  sessionTimerInterval = setInterval(updateSessionTimer, 1000);
-
-  // Vitals
-  if (myRole === "patient") startBroadcastingVitals();
-  else startLocalVitals();
-}
-
-async function leaveRoom(silent=false) {
-  if (room) { try { await room.disconnect(); } catch(e) {} }
-  cleanupRoom();
-  if (!silent) {
-    document.getElementById("app").classList.remove("visible");
-    document.getElementById("landing").style.display = "";
-    document.getElementById("landing").classList.remove("fade-out");
-    toast("You have left the session", "info");
-  }
-}
-
-function cleanupRoom() {
-  room = null; joining = false; micEnabled=true; camEnabled=true;
-  screenSharing=false; recording=false;
-  if (sessionTimerInterval) { clearInterval(sessionTimerInterval); sessionTimerInterval=null; }
-  document.getElementById("gridContainer").innerHTML = "";
-  participants.clear();
-  updateParticipantList();
-  document.getElementById("recBadge").style.display="none";
-  syncControls();
-}
-
-function onTrackSubscribed(track, publication, participant) {
-  if (track.kind === "video") attachVideoToTile(participant.identity, track);
-  if (track.kind === "audio") {
-    const el = track.attach();
-    el.autoplay = true;
-    document.body.appendChild(el);
-    const info = participants.get(participant.identity);
-    if (info) info.audioEl = el;
-  }
-}
-function onTrackUnsubscribed(track, publication, participant) {
-  if (track.kind === "video") detachVideoFromTile(participant.identity);
-  if (track.kind === "audio") track.detach().forEach(el=>el.remove());
-}
-function tryParseRole(meta) {
-  try { return JSON.parse(meta)?.role || "?"; } catch(e) { return meta || "?"; }
-}
-
-// ══════════════════════════════════════════════════════════
-//  MIC / CAM / SCREEN / RECORD
-// ══════════════════════════════════════════════════════════
-async function toggleMic() {
-  if (!room) { toast("Join a session first.", "warning"); return; }
-  micEnabled = !micEnabled;
-  await room.localParticipant.setMicrophoneEnabled(micEnabled);
-  syncControls();
-  toast(micEnabled ? "🎤 Microphone on" : "🔇 Microphone off", micEnabled?"success":"warning");
-}
-
-async function toggleCam() {
-  if (!room) { toast("Join a session first.", "warning"); return; }
-  camEnabled = !camEnabled;
-  await room.localParticipant.setCameraEnabled(camEnabled);
-  if (camEnabled) {
-    room.localParticipant.videoTrackPublications.forEach(pub => {
-      if (pub.track && pub.source === LivekitClient.Track.Source.Camera)
-        attachVideoToTile(myIdentity, pub.track);
-    });
-  } else { detachVideoFromTile(myIdentity); }
-  syncControls();
-  toast(camEnabled ? "📷 Camera on" : "📷 Camera off", camEnabled?"success":"warning");
-}
-
-async function toggleScreen() {
-  if (!room) { toast("Join a session first.", "warning"); return; }
-  if (!screenSharing) {
-    try {
-      await room.localParticipant.setScreenShareEnabled(true);
-      screenSharing = true;
-      toast("🖥 Screen sharing started", "success");
-    } catch(e) { toast("Screen share denied: " + e.message, "danger"); }
-  } else {
-    await room.localParticipant.setScreenShareEnabled(false);
-    screenSharing = false;
-    toast("🖥 Screen sharing stopped", "info");
-  }
-  syncControls();
-}
-
-function toggleRecord() {
-  recording = !recording;
-  document.getElementById("recBadge").style.display = recording ? "flex" : "none";
-  syncControls();
-  toast(recording ? "⏺ Recording started" : "⏹ Recording stopped", recording?"danger":"info");
-}
-
-function syncControls() {
-  const mic = document.getElementById("btnMic");
-  mic.className = "tb-btn " + (micEnabled ? "active-mic" : "muted-mic");
-  mic.innerHTML = micEnabled ? "<span>🎤</span> Mic On" : "<span>🔇</span> Mic Off";
-
-  const cam = document.getElementById("btnCam");
-  cam.className = "tb-btn " + (camEnabled ? "active-cam" : "off-cam");
-  cam.innerHTML = camEnabled ? "<span>📷</span> Cam On" : "<span>📷</span> Cam Off";
-
-  const share = document.getElementById("btnShare");
-  share.className = "tb-btn " + (screenSharing ? "sharing" : "");
-  share.innerHTML = screenSharing ? "<span>🖥</span> Stop Sharing" : "<span>🖥</span> Share Screen";
-
-  const rec = document.getElementById("btnRecord");
-  rec.className = "tb-btn " + (recording ? "recording" : "");
-  rec.innerHTML = recording ? "<span>⏹</span> Stop Rec" : "<span>⏺</span> Record";
-}
-
-// ══════════════════════════════════════════════════════════
-//  SESSION TIMER
-// ══════════════════════════════════════════════════════════
-function updateSessionTimer() {
-  if (!sessionStart) return;
-  const s = Math.floor((Date.now() - sessionStart) / 1000);
-  const mm = String(Math.floor(s/60)).padStart(2,"0");
-  const ss = String(s % 60).padStart(2,"0");
-  document.getElementById("sessionTimer").textContent = mm + ":" + ss;
-}
-
-// ══════════════════════════════════════════════════════════
-//  VITALS — SSE + CANVAS
-// ══════════════════════════════════════════════════════════
-let vitalsESS = null;
-let lastAlertTime = 0;
-
-function startBroadcastingVitals() {
-  if (vitalsESS) vitalsESS.close();
-  vitalsESS = new EventSource(`/vitals?room=${encodeURIComponent(myRoomName)}`);
-  vitalsESS.onmessage = (event) => {
-    const v = JSON.parse(event.data);
-    updateVitals(v);
-    if (room) broadcastData({ type:"vitals", data: v }, false);
-  };
-  vitalsESS.onerror = () => { if(vitalsESS) vitalsESS.close(); setTimeout(startBroadcastingVitals, 3000); };
-}
-
-function startLocalVitals() {
-  if (vitalsESS) vitalsESS.close();
-  vitalsESS = new EventSource(`/vitals?room=${encodeURIComponent(myRoomName)}`);
-  vitalsESS.onmessage = (event) => updateVitals(JSON.parse(event.data));
-  vitalsESS.onerror = () => { if(vitalsESS) vitalsESS.close(); setTimeout(startLocalVitals, 3000); };
-}
-
-function drawWave(ctx, data, color, glowColor, minV, maxV) {
-  const W = ctx.canvas.width, H = ctx.canvas.height;
-  ctx.clearRect(0, 0, W, H);
-
-  // Glow
-  ctx.shadowBlur  = 8;
-  ctx.shadowColor = glowColor;
-  ctx.beginPath();
-  ctx.strokeStyle = color;
-  ctx.lineWidth   = 1.6;
-  for (let i = 0; i < data.length; i++) {
-    const x = i * (W / (data.length - 1));
-    const v = Math.max(minV, Math.min(maxV, data[i]));
-    const y = H - ((v - minV) / (maxV - minV)) * (H * 0.85) - H * 0.075;
-    i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
-  }
-  ctx.stroke();
-  ctx.shadowBlur = 0;
-}
-
-function drawSparkline(canvasId, data, color) {
-  const canvas = document.getElementById(canvasId);
-  if (!canvas) return;
-  const ctx = canvas.getContext("2d");
-  const W = canvas.width, H = canvas.height;
-  ctx.clearRect(0, 0, W, H);
-  const valid = data.filter(v => v != null);
-  if (valid.length < 2) return;
-  const min = Math.min(...valid) - 1, max = Math.max(...valid) + 1;
-  ctx.beginPath();
-  ctx.strokeStyle = color; ctx.lineWidth = 1.5;
-  valid.forEach((v, i) => {
-    const x = i * (W / (valid.length - 1));
-    const y = H - ((v - min) / (max - min)) * H;
-    i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
-  });
-  ctx.stroke();
-}
-
-function trendInfo(cur, prev, okLow, okHigh) {
-  if (prev == null || cur == null) return ["—", "trend-ok"];
-  if (cur > okHigh)  return [`↑ ${cur > okHigh*1.1 ? "Critical":"High"}`, "trend-bad"];
-  if (cur < okLow)   return [`↓ ${cur < okLow*0.9  ? "Critical":"Low"}`,  "trend-bad"];
-  return cur > prev ? ["↑ Rising", "trend-warn"] : cur < prev ? ["↓ Falling", "trend-warn"] : ["→ Stable", "trend-ok"];
-}
-
-function updateVitals(v) {
-  ecgData.push(v.ecg); ecgData.shift();
-  ppgData.push(v.ppg); ppgData.shift();
-  hrHistory.push(v.hr);   hrHistory.shift();
-  spo2History.push(v.spo2); spo2History.shift();
-
-  drawWave(ecgCtx, ecgData, "#00e676", "#00e676", -1.5, 2.0);
-  drawWave(ppgCtx, ppgData, "#00d4ff", "#00d4ff",  40,  130);
-  drawSparkline("spHR",   hrHistory,   "#00e676");
-  drawSparkline("spSpO2", spo2History, "#00d4ff");
-
-  const set = (valId, trendId, cardId, val, prev, okL, okH, unit="") => {
-    const el = document.getElementById(valId);
-    if (el) el.textContent = val != null ? val : "--";
-    const [tr, tc] = trendInfo(val, prev, okL, okH);
-    const te = document.getElementById(trendId);
-    if (te) { te.textContent = tr; te.className = "m-trend " + tc; }
-    const card = document.getElementById(cardId);
-    if (card) {
-      card.classList.toggle("alert", tc === "trend-bad");
+    // TOASTS
+    function toast(msg, type="info", dur=3500) {
+      const c = document.getElementById("toastContainer");
+      const t = document.createElement("div"); t.className = `toast ${type}`; t.textContent = msg;
+      c.appendChild(t);
+      setTimeout(() => { t.style.opacity="0"; t.style.transition="opacity .4s"; setTimeout(()=>t.remove(),400); }, dur);
     }
-  };
 
-  set("vHR",      "tHR",      "mc-hr",      v.hr,      lastVitals.hr,      60, 100);
-  set("vSpO2",    "tSpO2",    "mc-spo2",    v.spo2,    lastVitals.spo2,    94, 100);
-  set("vTemp",    "tTemp",    "mc-temp",    v.temp,    lastVitals.temp,    36, 37.5);
-  set("vBP",      "tBP",      "mc-bp",      v.bp_sys,  lastVitals.bp_sys, 90, 135);
-  set("vRR",      "tRR",      "mc-rr",      v.rr,      lastVitals.rr,     12, 20);
-  set("vGlucose", "tGlucose", "mc-glucose", v.glucose, lastVitals.glucose, 70, 110);
+    function configureRoleUI() {
+      document.querySelectorAll(".doctor-only").forEach(el => el.style.display = myRole==="doctor"?"block":"none");
+      document.querySelectorAll(".patient-only").forEach(el => el.style.display = myRole!=="doctor"?"block":"none");
+    }
 
-  document.getElementById("vBP").textContent = (v.bp_sys||"--") + "/" + (v.bp_dia||"--");
+    async function admitUser(rName, reqId) {
+      try {
+        await fetch('/admit', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({room:rName,req_id:reqId})});
+        toast("Admitted!", "success");
+      } catch(e) { toast("Failed to admit","danger"); }
+    }
 
-  // Alert
-  const alerting = v.hr<50||v.hr>110 || v.spo2<94 || v.temp>38.5 || v.bp_sys>160;
-  const ab = document.getElementById("alertBanner");
-  ab.classList.toggle("show", alerting);
-  if (alerting) {
-    const reasons = [];
-    if (v.hr<50||v.hr>110) reasons.push(`HR: ${v.hr} bpm`);
-    if (v.spo2<94)         reasons.push(`SpO₂: ${v.spo2}%`);
-    if (v.temp>38.5)       reasons.push(`Temp: ${v.temp}°C`);
-    if (v.bp_sys>160)      reasons.push(`BP: ${v.bp_sys}/${v.bp_dia}`);
-    document.getElementById("alertText").textContent = "Abnormal: " + reasons.join(" · ");
-    if (Date.now() - lastAlertTime > 10000) { playAlert(); lastAlertTime = Date.now(); }
-  }
+    // JOIN - with explicit camera permission request first
+    async function joinRoom() {
+      if (joining || room) { toast("Already connected.","warning"); return; }
+      joining = true;
 
-  lastVitals = v;
-}
+      let baseName = document.getElementById("l-name").value.trim() || "User";
+      myIdentity = baseName + "-" + Math.random().toString(36).slice(2,6);
+      myRoomName = document.getElementById("l-room").value.trim() || "room-1";
+      const details = document.getElementById("l-details").value.trim();
+      const dLower = details.toLowerCase();
+      const isHost = myIdentity.toLowerCase().startsWith('dr.') || myIdentity.toLowerCase().startsWith('dr ') || dLower.includes('admin') || dLower.includes('doctor');
+      myRole = isHost ? "doctor" : "patient";
 
-// ══════════════════════════════════════════════════════════
-//  VITALS PROFILE (doctor sets patient condition)
-// ══════════════════════════════════════════════════════════
-async function setProfile(name) {
-  currentProfile = name;
-  document.querySelectorAll(".prof-btn").forEach(b => b.classList.remove("active"));
-  document.querySelector(`.prof-btn[onclick="setProfile('${name}')"]`)?.classList.add("active");
-  try {
-    await fetch("/vitals/profile", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ room: myRoomName, profile: name })
-    });
-    toast(`🩺 Patient profile set: ${name}`, "success");
-  } catch(e) {}
-}
-
-// ══════════════════════════════════════════════════════════
-//  PRESCRIPTION PAD
-// ══════════════════════════════════════════════════════════
-function addMedRow(name="", dosage="", frequency="") {
-  const list = document.getElementById("medList");
-  const row  = document.createElement("div");
-  row.className = "med-row";
-  row.innerHTML = `
-    <input class="med-name" placeholder="Medication name" value="${name}">
-    <input class="med-dosage" placeholder="Dosage" value="${dosage}">
-    <input class="med-freq" placeholder="Frequency" value="${frequency}">
-    <button class="remove-med-btn" onclick="this.parentElement.remove()">✕</button>`;
-  list.appendChild(row);
-}
-
-async function sendPrescription() {
-  if (!room) { toast("Join a session first.", "warning"); return; }
-  const meds = [...document.querySelectorAll("#medList .med-row")].map(r => ({
-    name: r.querySelector(".med-name").value,
-    dosage: r.querySelector(".med-dosage").value,
-    frequency: r.querySelector(".med-freq").value,
-  })).filter(m => m.name.trim());
-
-  if (!meds.length) { toast("Add at least one medication.", "warning"); return; }
-
-  const rx = {
-    room: myRoomName,
-    doctor: myIdentity,
-    patient_name: document.getElementById("rxPatient").value || "Patient",
-    date: document.getElementById("rxDate").value || new Date().toLocaleDateString(),
-    medications: meds,
-    instructions: document.getElementById("rxInstructions").value,
-  };
-
-  await fetch("/prescription", { method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(rx) });
-  broadcastData({ type:"prescription", data: rx });
-  toast("📤 Prescription sent to patient", "success");
-}
-
-function renderReceivedPrescription(rx) {
-  const div = document.getElementById("rxDisplay");
-  div.innerHTML = `
-    <div class="rx-received fade-in">
-      <div class="rx-received-title">💊 Prescription from Dr. ${rx.doctor}</div>
-      <div style="font-size:11px;color:var(--text-3);margin-bottom:10px">Patient: ${rx.patient_name} · Date: ${rx.date}</div>
-      ${rx.medications.map(m=>`
-        <div class="rx-med-item">
-          <div class="rx-med-name">${m.name}</div>
-          <div class="rx-med-detail">Dosage: ${m.dosage} · Frequency: ${m.frequency}</div>
-        </div>`).join("")}
-      ${rx.instructions ? `<div style="margin-top:8px;font-size:11px;color:var(--text-2);background:var(--glass);padding:8px;border-radius:8px">${rx.instructions}</div>`:""}
-      <button class="ack-btn" onclick="acknowledgeRx(this)">✅ Acknowledge & Understood</button>
-    </div>`;
-  // Switch to inputs tab and notify
-  if (myRole === "patient") {
-    switchTab("inputs");
-    toast("💊 New prescription received from doctor", "success");
-  }
-}
-
-function acknowledgeRx(btn) {
-  btn.textContent = "✅ Acknowledged";
-  btn.disabled = true;
-  broadcastData({ type:"rx_ack", patient: myIdentity });
-  toast("Prescription acknowledged", "success");
-}
-
-// ══════════════════════════════════════════════════════════
-//  QUESTIONNAIRE
-// ══════════════════════════════════════════════════════════
-const Q_TEMPLATES = {
-  general: ["Do you have any fever?","Rate your pain level (0–10)","Do you have headache or dizziness?","Any recent allergic reactions?","How many hours of sleep per night?"],
-  cardiac: ["Do you feel chest pain or pressure?","Any shortness of breath at rest?","Do you experience palpitations?","Any swelling in feet or ankles?","Family history of heart disease?"],
-  respiratory: ["Do you have a persistent cough?","Any wheezing or breathlessness?","Rate your breathing difficulty (0–10)","Do you use an inhaler?","Any recent respiratory infection?"],
-  diabetes: ["What is your fasting glucose level?","Do you feel excessive thirst?","Any numbness in hands/feet?","Are you on insulin therapy?","Do you check glucose regularly?"],
-};
-
-function loadQTemplate(name) {
-  document.getElementById("qBuilderList").innerHTML = "";
-  (Q_TEMPLATES[name] || []).forEach(q => addQRow(q));
-  toast(`Loaded ${name} questionnaire template`, "info");
-}
-
-function addQRow(text="") {
-  const list = document.getElementById("qBuilderList");
-  const row  = document.createElement("div");
-  row.className = "q-item-row";
-  row.innerHTML = `
-    <input class="q-question-text" placeholder="Enter question…" value="${text}">
-    <button class="remove-med-btn" onclick="this.parentElement.remove()">✕</button>`;
-  list.appendChild(row);
-}
-
-async function sendQuestionnaire() {
-  if (!room) { toast("Join a session first.", "warning"); return; }
-  const questions = [...document.querySelectorAll(".q-question-text")].map(i=>i.value).filter(q=>q.trim());
-  if (!questions.length) { toast("Add at least one question.", "warning"); return; }
-
-  const q = { room: myRoomName, doctor: myIdentity, questions };
-  await fetch("/questionnaire", { method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(q) });
-  broadcastData({ type:"questionnaire", data: q });
-  toast("📨 Questionnaire sent to patient", "success");
-}
-
-function renderQuestionnaire(q) {
-  const div = document.getElementById("qDisplay");
-  div.innerHTML = `
-    <div class="q-card fade-in">
-      <div class="q-title">📝 Questionnaire from ${q.doctor}</div>
-      ${q.questions.map((qText,i)=>`
-        <div class="q-question">
-          <label>${i+1}. ${qText}</label>
-          <input class="q-answer" data-idx="${i}" placeholder="Your answer…">
-        </div>`).join("")}
-      <button class="submit-q-btn" onclick="submitAnswers(${JSON.stringify(q.questions).replace(/</g,'&lt;')})">📬 Submit Answers</button>
-    </div>`;
-  if (myRole === "patient") {
-    switchTab("inputs");
-    toast("📝 New questionnaire received", "success");
-  }
-}
-
-function submitAnswers(questions) {
-  const answers = [...document.querySelectorAll(".q-answer")].map(i=>i.value);
-  broadcastData({ type:"q_answers", patient: myIdentity, questions, answers });
-  toast("✅ Answers submitted to doctor", "success");
-  document.querySelector(".submit-q-btn").textContent = "✅ Submitted";
-  document.querySelector(".submit-q-btn").disabled = true;
-}
-
-// ══════════════════════════════════════════════════════════
-//  DATA CHANNEL (broadcast + receive)
-// ══════════════════════════════════════════════════════════
-function broadcastData(obj, reliable=true) {
-  if (!room) return;
-  const payload = new TextEncoder().encode(JSON.stringify(obj));
-  room.localParticipant.publishData(payload, { reliable });
-}
-
-function handleDataMessage(msg, from) {
-  switch (msg.type) {
-    case "vitals":
-      updateVitals(msg.data);
-      break;
-    case "chat":
-      appendChat(from, msg.text, false);
-      if (activeTab !== "chat") {
-        chatUnread++;
-        updateTabLabel("chat","💬","Chat", chatUnread);
+      // STEP 1: Explicitly request camera+mic permissions BEFORE LiveKit
+      // This is required on Raspberry Pi Chromium to trigger the permission dialog
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+        stream.getTracks().forEach(t => t.stop());
+        toast("Camera and mic ready!", "success");
+      } catch(e) {
+        toast("Cam/Mic access failed: " + e.message, "warning");
+        console.warn("Camera/Mic permission error:", e);
       }
-      break;
-    case "prescription":
-      renderReceivedPrescription(msg.data);
-      break;
-    case "questionnaire":
-      renderQuestionnaire(msg.data);
-      break;
-    case "q_answers":
-      if (myRole === "doctor") {
-        toast(`📬 ${msg.patient} submitted questionnaire answers`, "success");
-        showAnswersForDoctor(msg);
+
+      try {
+        const reqRes = await fetch("/request-join", {
+          method:"POST", headers:{"Content-Type":"application/json"},
+          body:JSON.stringify({room:myRoomName, name:myIdentity, details, is_host:isHost})
+        });
+        const reqData = await reqRes.json();
+
+        if (!isHost) {
+          // Server auto-admits everyone in kiosk mode - no waiting needed
+          // Just proceed directly to LiveKit connection
+        } else {
+          if (waitingRoomInterval) clearInterval(waitingRoomInterval);
+          waitingRoomInterval = setInterval(async () => {
+            if (!room) return;
+            try {
+              const r = await fetch("/waiting-room/" + myRoomName);
+              const w = await r.json();
+              const wl = document.getElementById("waitingList");
+              const wAlert = document.getElementById("waitingAlert");
+              if (wAlert) wAlert.style.display = w.length > 0 ? "block" : "none";
+              if(wl) wl.innerHTML = w.map(u => `<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;background:rgba(255,255,255,0.05);padding:5px;border-radius:5px;">
+                <div><b style="color:#fff;font-size:10px;">${u.name}</b><br><span style="font-size:9px;color:#aaa">${u.details||''}</span></div>
+                <button onclick="admitUser('${myRoomName}','${u.id}')" style="background:var(--accent2);color:#000;border:none;border-radius:4px;padding:3px 7px;font-size:10px;font-weight:bold;cursor:pointer;">Admit</button>
+              </div>`).join("") || "No one waiting.";
+            } catch(e){}
+          }, 3000);
+        }
+      } catch(e) { toast("Error joining: "+e.message,"danger"); joining=false; return; }
+
+      document.getElementById("landing").style.display = "none";
+      document.getElementById("app").style.display = "flex";
+      configureRoleUI();
+      document.getElementById("roomPill").textContent = "Room: " + myRoomName;
+      const rp = document.getElementById("rolePill");
+      rp.className = `role-pill ${myRole}`; rp.textContent = myRole;
+      try { document.getElementById("rxDate").valueAsDate = new Date(); } catch(e) {}
+
+      // Fetch LiveKit Token
+      let data;
+      try {
+        const res = await fetch("/token", {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({room:myRoomName,identity:myIdentity,role:myRole})});
+        data = await res.json();
+      } catch(e) { toast("Token error: "+e.message,"danger"); joining=false; return; }
+
+      room = new LivekitClient.Room({ adaptiveStream: true, dynacast: true });
+
+      room.on(LivekitClient.RoomEvent.ParticipantConnected, p => addParticipantTile(p.identity, tryParseRole(p.metadata), false));
+      room.on(LivekitClient.RoomEvent.TrackSubscribed, onTrackSubscribed);
+      room.on(LivekitClient.RoomEvent.TrackUnsubscribed, onTrackUnsubscribed);
+      room.on(LivekitClient.RoomEvent.ParticipantDisconnected, p => removeParticipant(p.identity));
+      room.on(LivekitClient.RoomEvent.TrackMuted, (pub,p) => updateTileStatus(p.identity, pub.kind, true));
+      room.on(LivekitClient.RoomEvent.TrackUnmuted, (pub,p) => updateTileStatus(p.identity, pub.kind, false));
+      room.on(LivekitClient.RoomEvent.DataReceived, (payload, p) => {
+        try { const msg = JSON.parse(new TextDecoder().decode(payload)); handleDataMessage(msg, p?.identity||"?"); } catch(e){}
+      });
+      room.on(LivekitClient.RoomEvent.Disconnected, () => { toast("Disconnected","danger"); cleanupRoom(); });
+
+      // KEY FIX: Attach LOCAL video as soon as LiveKit publishes it
+      room.on(LivekitClient.RoomEvent.LocalTrackPublished, (pub) => {
+        if (pub.track && pub.track.kind === 'video') {
+          attachVideo(myIdentity, pub.track);
+        }
+      });
+
+      await room.connect(data.url, data.token);
+      toast("Connected!", "success");
+
+      addParticipantTile(myIdentity, myRole, true);
+
+      try {
+        await room.localParticipant.setCameraEnabled(true);
+        camEnabled = true;
+      } catch(e) {
+        console.warn("Camera failed:", e);
+        toast("Camera failed: " + e.message, "warning");
+        camEnabled = false;
       }
-      break;
-    case "rx_ack":
-      if (myRole === "doctor") toast(`✅ ${msg.patient} acknowledged the prescription`, "success");
-      break;
-    case "host_cmd":
-      handleHostCommand(msg);
-      break;
-  }
-}
 
-function handleHostCommand(msg) {
-  if (msg.cmd === "mute" && msg.target === myIdentity) {
-    if (room && micEnabled) {
-      micEnabled = false;
-      room.localParticipant.setMicrophoneEnabled(false);
+      try {
+        await room.localParticipant.setMicrophoneEnabled(true);
+        micEnabled = true;
+      } catch(e) {
+        console.warn("Mic failed:", e);
+        micEnabled = false;
+      }
+
       syncControls();
-      toast("🔇 Host muted your microphone", "warning");
+
+      // Attach any already-published local video tracks
+      room.localParticipant.videoTrackPublications.forEach(pub => {
+        if(pub.track) attachVideo(myIdentity, pub.track);
+      });
+      room.remoteParticipants.forEach(p => {
+        addParticipantTile(p.identity, tryParseRole(p.metadata), false);
+        p.trackPublications.forEach(pub => { if(pub.track && pub.isSubscribed) onTrackSubscribed(pub.track, pub, p); });
+      });
+
+      joining = false;
+      sessionStart = Date.now();
+      sessionTimerInterval = setInterval(() => {
+        const diff = Math.floor((Date.now()-sessionStart)/1000);
+        document.getElementById("sessionTimer").textContent = String(Math.floor(diff/60)).padStart(2,'0')+":"+String(diff%60).padStart(2,'0');
+      }, 1000);
+
+      // VITALS SSE STREAM
+      if (vitalsESS) vitalsESS.close();
+      vitalsESS = new EventSource(`/vitals?room=${encodeURIComponent(myRoomName)}`);
+      vitalsESS.onmessage = (e) => {
+        try { updateVitals(JSON.parse(e.data)); } catch(err) {}
+      };
+      vitalsESS.onerror = () => console.warn("Vitals stream reconnecting...");
     }
-  } else if (msg.cmd === "mute_all" && msg.target !== myIdentity) {
-    if (room && micEnabled) {
-      micEnabled = false;
-      room.localParticipant.setMicrophoneEnabled(false);
+
+    async function leaveRoom() { if(room) { await room.disconnect(); } cleanupRoom(); }
+    function cleanupRoom() {
+      room = null;
+      document.getElementById("app").style.display = "none";
+      document.getElementById("landing").style.display = "flex";
+      if (sessionTimerInterval) clearInterval(sessionTimerInterval);
+      if (vitalsESS) { vitalsESS.close(); vitalsESS = null; }
+      if (waitingRoomInterval) clearInterval(waitingRoomInterval);
+      document.getElementById("gridContainer").innerHTML = "";
+      document.getElementById("participantList").innerHTML = "";
+      participants.clear(); unpinVideo();
+    }
+
+    // CONTROLS
+    async function toggleMic() {
+      if(!room) return;
+      micEnabled = !micEnabled;
+      try { await room.localParticipant.setMicrophoneEnabled(micEnabled); } catch(e) { console.warn(e); }
       syncControls();
-      toast("🔇 Host muted all participants", "warning");
     }
-  } else if (msg.cmd === "kick" && msg.target === myIdentity) {
-    leaveRoom();
-    toast("You were removed from the session by the host.", "danger");
-  } else if (msg.cmd === "grant_share" && msg.target === myIdentity) {
-    toast("🖥 Host granted you screen share permission", "success");
-  }
-}
+    async function toggleCam() {
+      if(!room) return;
+      camEnabled = !camEnabled;
+      try { await room.localParticipant.setCameraEnabled(camEnabled); } catch(e) { console.warn(e); }
+      syncControls();
+    }
+    function syncControls() {
+      const bM = document.getElementById("btnMic");
+      const bC = document.getElementById("btnCam");
+      if(bM) { bM.textContent = micEnabled?"MIC ON":"MIC OFF"; bM.style.color = micEnabled?"#00e676":"#ff5252"; bM.style.borderColor = micEnabled?"#00e676":"#ff5252"; }
+      if(bC) { bC.textContent = camEnabled?"CAM ON":"CAM OFF"; bC.style.color = camEnabled?"#00e676":"#ff5252"; bC.style.borderColor = camEnabled?"#00e676":"#ff5252"; }
+    }
 
-function showAnswersForDoctor(msg) {
-  const pane = document.getElementById("qDisplay");
-  if (!pane) return;
-  let html = `<div class="q-card fade-in"><div class="q-title">📬 Answers from ${msg.patient}</div>`;
-  (msg.questions||[]).forEach((q,i) => {
-    html += `<div class="q-question"><label>${i+1}. ${q}</label><div style="background:var(--glass);border-radius:8px;padding:7px 10px;font-size:12px;color:var(--text-1);margin-top:4px">${msg.answers[i]||"—"}</div></div>`;
-  });
-  html += "</div>";
-  document.getElementById("qDisplay").innerHTML = html;
-  switchTab("inputs");
-}
+    // PARTICIPANTS & VIDEO
+    function tryParseRole(meta) { try { return JSON.parse(meta||"{}").role||"patient"; } catch(e){ return "patient"; } }
+    function addParticipantTile(id, role, isMe) {
+      if(participants.has(id)) return;
+      participants.set(id, {id, role, isMe});
+      const tile = document.createElement("div"); tile.className="participant-tile"; tile.id="tile-"+id;
+      tile.innerHTML = `
+        <div class="tile-avatar"><div class="initials">${(id.charAt(0)||"").toUpperCase()}</div><div class="av-name">${id}${isMe?" (You)":""}</div></div>
+        <div class="tile-label">
+          <div style="display:flex;align-items:center;gap:3px;"><div style="width:5px;height:5px;border-radius:50%;background:${ROLE_COLORS[role]||"#fff"}"></div><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:75px;font-size:9px;">${id}</span></div>
+          <div style="display:flex;gap:3px;" id="status-${id}">
+            ${isMe ?
+              `<button onclick="event.stopPropagation();toggleMic()" style="background:rgba(0,0,0,0.85);border:1px solid #fff;border-radius:3px;cursor:pointer;padding:2px 5px;font-size:9px;font-weight:bold;color:#fff;" id="tile-mic-btn">MIC</button>
+               <button onclick="event.stopPropagation();toggleCam()" style="background:rgba(0,0,0,0.85);border:1px solid #fff;border-radius:3px;cursor:pointer;padding:2px 5px;font-size:9px;font-weight:bold;color:#fff;" id="tile-cam-btn">CAM</button>` :
+              `<span id="mic-${id}" style="color:#ff5252;display:none;background:rgba(0,0,0,0.85);padding:2px 4px;font-size:8px;font-weight:bold;border-radius:3px;">MUTED</span>
+               <span id="cam-${id}" style="color:#ff5252;display:none;background:rgba(0,0,0,0.85);padding:2px 4px;font-size:8px;font-weight:bold;border-radius:3px;">NO CAM</span>`
+            }
+          </div>
+        </div>`;
+      tile.onclick = () => pinParticipant(id);
+      document.getElementById("gridContainer").appendChild(tile);
+      updateParticipantsList();
+    }
+    function removeParticipant(id) {
+      if(pinnedId===id) unpinVideo();
+      const t = document.getElementById("tile-"+id); if(t) t.remove();
+      participants.delete(id); updateParticipantsList();
+    }
+    function attachVideo(id, track) {
+      const tile = document.getElementById("tile-"+id); if(!tile) return;
+      let vid = tile.querySelector("video");
+      if(!vid) {
+        vid = document.createElement("video");
+        vid.autoplay = true; vid.playsInline = true; vid.muted = true;
+        tile.insertBefore(vid, tile.firstChild);
+      }
+      track.attach(vid);
+      const avatar = tile.querySelector(".tile-avatar");
+      if (avatar) avatar.style.display = "none";
+    }
+    function attachAudio(id, track) {
+      let aud = document.getElementById("audio-"+id);
+      if(!aud) { aud=document.createElement("audio"); aud.id="audio-"+id; aud.autoplay=true; document.getElementById("audioElements").appendChild(aud); }
+      track.attach(aud);
+    }
+    function onTrackSubscribed(track, pub, p) {
+      addParticipantTile(p.identity, tryParseRole(p.metadata), false);
+      if(track.kind==="video") attachVideo(p.identity, track);
+      if(track.kind==="audio") attachAudio(p.identity, track);
+    }
+    function onTrackUnsubscribed(track) { track.detach(); }
 
-// ══════════════════════════════════════════════════════════
-//  CHAT
-// ══════════════════════════════════════════════════════════
-function appendChat(who, text, isMe=false) {
-  const box = document.getElementById("chatMessages");
-  const msg = document.createElement("div");
-  msg.className = "chat-msg " + (isMe ? "mine" : "theirs");
-  const now = new Date();
-  const time = now.getHours().toString().padStart(2,"0")+":"+now.getMinutes().toString().padStart(2,"0");
-  msg.innerHTML = `<div class="msg-who">${who}</div><div class="msg-text">${escapeHtml(text)}</div><div class="msg-time">${time}</div>`;
-  box.appendChild(msg);
-  box.scrollTop = box.scrollHeight;
-}
+    function pinParticipant(id) {
+      const tile = document.getElementById("tile-"+id); if(!tile) return;
+      if(pinnedId===id) { unpinVideo(); return; }
+      if(pinnedId) unpinVideo();
+      pinnedId = id;
+      document.getElementById("max-video-container").innerHTML="";
+      document.getElementById("max-video-container").appendChild(tile);
+      document.getElementById("vitals-view").style.display="none";
+      document.getElementById("max-video-view").style.display="flex";
+    }
+    function unpinVideo() {
+      if(!pinnedId) return;
+      const tile = document.getElementById("tile-"+pinnedId);
+      if(tile) document.getElementById("gridContainer").appendChild(tile);
+      pinnedId=null;
+      document.getElementById("max-video-view").style.display="none";
+      document.getElementById("vitals-view").style.display="flex";
+    }
+    function updateParticipantsList() {
+      document.getElementById("pCount").textContent = participants.size;
+      document.getElementById("participantList").innerHTML = Array.from(participants.values()).map(p =>
+        `<div style="display:flex;justify-content:space-between;margin-bottom:4px;font-size:10px;padding:5px;background:rgba(255,255,255,0.02);border-radius:4px;">
+           <span><div style="display:inline-block;width:5px;height:5px;background:${ROLE_COLORS[p.role]||"#fff"};border-radius:50%;margin-right:4px;"></div>${p.id}${p.isMe?" (You)":""}</span>
+         </div>`).join("");
+    }
+    function updateTileStatus(id, kind, isMuted) {
+      const el = document.getElementById((kind==="audio"?"mic-":"cam-")+id);
+      if(el) el.style.display = isMuted?"inline-block":"none";
+    }
 
-function sendChat() {
-  const input = document.getElementById("chatInput");
-  const text  = input.value.trim();
-  if (!text || !room) return;
-  appendChat(myIdentity + " (You)", text, true);
-  broadcastData({ type:"chat", text }, true);
-  input.value = "";
-}
+    // DATA / CHAT
+    function broadcastData(msg) {
+      if(!room||!room.localParticipant) return;
+      room.localParticipant.publishData(new TextEncoder().encode(JSON.stringify(msg)), {reliable:true});
+    }
+    function handleDataMessage(msg, from) {
+      if(msg.type==="chat") {
+        appendChat(from, msg.text, false);
+        if(activeTab!=="chat") { chatUnread++; document.getElementById("tab-chat").textContent=`CHAT(${chatUnread})`; }
+      }
+      if(msg.type==="prescription") renderReceivedPrescription(msg.data);
+    }
+    function sendChat() {
+      const i=document.getElementById("chatInput"); const txt=i.value.trim(); if(!txt)return;
+      appendChat(myIdentity, txt, true); broadcastData({type:"chat",text:txt}); i.value="";
+    }
+    function appendChat(who, txt, isMe) {
+      const div=document.createElement("div"); div.className=`chat-msg ${isMe?"mine":"other"}`;
+      div.innerHTML=`<div class="sender">${who}</div><div>${txt}</div>`;
+      const c=document.getElementById("chatMessages"); c.appendChild(div); c.scrollTop=c.scrollHeight;
+    }
 
-function escapeHtml(t) {
-  return t.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
-}
+    // PRESCRIPTION
+    function addMedRow() {
+      const d=document.createElement("div"); d.style="display:flex;gap:4px;margin-bottom:4px;";
+      d.innerHTML=`<input class="med-name" placeholder="Name" style="flex:2;font-size:10px;padding:5px;">
+                   <input class="med-dosage" placeholder="Dose" style="flex:1;font-size:10px;padding:5px;">
+                   <input class="med-freq" placeholder="Freq" style="flex:1;font-size:10px;padding:5px;">
+                   <button style="background:#ff5252;color:#fff;border:none;border-radius:4px;padding:0 6px;cursor:pointer;" onclick="this.parentElement.remove()">X</button>`;
+      document.getElementById("medList").appendChild(d);
+    }
+    function generatePDF(rx) {
+      if(!rx) return;
+      const iframe=document.createElement('iframe'); iframe.style.display='none'; document.body.appendChild(iframe);
+      const doc=iframe.contentWindow.document; doc.open();
+      doc.write(`<html><head><title>Prescription</title><style>body{font-family:sans-serif;padding:40px;}table{width:100%;border-collapse:collapse;margin-top:20px;}th,td{border:1px solid #ccc;padding:10px;}h2{color:#0056b3;}</style></head><body>
+        <h2>MediConnect Prescription</h2><p><b>Doctor:</b> ${rx.doctor}</p><p><b>Patient:</b> ${rx.patient_name}</p><p><b>Date:</b> ${rx.date}</p>
+        <table><tr><th>Medication</th><th>Dosage</th><th>Frequency</th></tr>
+        ${rx.medications.map(m=>`<tr><td>${m.name}</td><td>${m.dosage}</td><td>${m.frequency}</td></tr>`).join('')}
+        </table>${rx.instructions?`<p><b>Instructions:</b> ${rx.instructions}</p>`:''}
+      </body></html>`);
+      doc.close();
+      setTimeout(()=>{iframe.contentWindow.focus();iframe.contentWindow.print();setTimeout(()=>document.body.removeChild(iframe),1000);},500);
+    }
+    async function sendPrescription() {
+      const meds=[...document.querySelectorAll("#medList div")].map(r=>({name:r.querySelector(".med-name").value,dosage:r.querySelector(".med-dosage").value,frequency:r.querySelector(".med-freq").value})).filter(m=>m.name.trim());
+      if(!meds.length) return toast("Add medication.","warning");
+      const rx={room:myRoomName,doctor:myIdentity,patient_name:document.getElementById("rxPatient").value||"Patient",date:document.getElementById("rxDate").value,medications:meds,instructions:document.getElementById("rxInstructions").value};
+      await fetch("/prescription",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(rx)});
+      broadcastData({type:"prescription",data:rx}); toast("Sent!","success"); generatePDF(rx);
+    }
+    function renderReceivedPrescription(rx) {
+      lastReceivedRx=rx;
+      const d=document.getElementById("patientRxList");
+      let h=`<div style="background:var(--bg-panel);padding:9px;border-radius:6px;border-left:3px solid var(--accent1);margin-top:7px;"><div style="font-size:9px;color:var(--text-2);margin-bottom:5px;">From: ${rx.doctor} | ${rx.date}</div>`;
+      rx.medications.forEach(m=>h+=`<div style="font-size:10px;"><b>${m.name}</b> - ${m.dosage} (${m.frequency})</div>`);
+      if(rx.instructions) h+=`<div style="margin-top:5px;font-size:9px;color:var(--text-3);"><i>"${rx.instructions}"</i></div>`;
+      h+=`<button class="btn-primary" style="margin-top:7px;padding:5px;font-size:10px;" onclick="generatePDF(lastReceivedRx)">Download PDF</button></div>`;
+      if(d.innerHTML.includes("No prescriptions")) d.innerHTML=h; else d.innerHTML=h+d.innerHTML;
+      if(activeTab!=="pad") switchTab("pad");
+    }
 
-// ══════════════════════════════════════════════════════════
-//  ROLE UI CONFIGURATION
-// ══════════════════════════════════════════════════════════
-function configureRoleUI() {
-  const isDoctor = myRole === "doctor";
+    // VITALS - auto-scaling canvas for real ADC hardware data
+    const ecgCtx = document.getElementById("ecgCanvas").getContext("2d");
+    const ppgCtx = document.getElementById("ppgCanvas").getContext("2d");
+    const ecgData = [], ppgData = [];
+    const MAX_POINTS = 150;
 
-  // Show/hide doctor-only elements
-  document.querySelectorAll(".doctor-only").forEach(el => el.classList.toggle("visible", isDoctor));
-  document.querySelectorAll(".doctor-only-grid").forEach(el => { if(isDoctor) el.style.display="grid"; });
-  document.querySelectorAll(".doctor-only-flex").forEach(el => { if(isDoctor) el.style.display="flex"; });
+    function drawWave(ctx, data, color) {
+      const W = ctx.canvas.width, H = ctx.canvas.height;
+      ctx.clearRect(0,0,W,H);
+      // Always draw a center baseline
+      ctx.beginPath(); ctx.strokeStyle = "rgba(255,255,255,0.08)"; ctx.lineWidth = 1;
+      ctx.moveTo(0, H/2); ctx.lineTo(W, H/2); ctx.stroke();
+      if (data.length < 2) return;
+      let minV = Math.min(...data), maxV = Math.max(...data);
+      const range = maxV - minV;
+      if(range < 0.001) { minV -= 1; maxV += 1; }
+      const pMin = minV - range*0.12, pMax = maxV + range*0.12;
+      ctx.beginPath(); ctx.strokeStyle = color; ctx.lineWidth = 2;
+      ctx.shadowBlur = 6; ctx.shadowColor = color;
+      for (let i=0; i<data.length; i++) {
+        const x = (i/MAX_POINTS)*W;
+        const y = H - ((data[i]-pMin)/(pMax-pMin))*H;
+        if(i===0) ctx.moveTo(x,y); else ctx.lineTo(x,y);
+      }
+      ctx.stroke();
+    }
 
-  // Show prescription write/read sections
-  document.getElementById("rxWriteSection").style.display  = isDoctor ? "block" : "none";
-  document.getElementById("rxReadSection").style.display   = isDoctor ? "none"  : "block";
-  document.getElementById("hostControlsSection").style.display = isDoctor ? "block":"none";
-  document.getElementById("profileSection").style.display = isDoctor ? "block":"none";
-}
-
-// ══════════════════════════════════════════════════════════
-//  BOOT
-// ══════════════════════════════════════════════════════════
-// Pre-draw empty canvases
-drawWave(ecgCtx, ecgData, "#00e676", "#00e676", -1.5, 2.0);
-drawWave(ppgCtx, ppgData, "#00d4ff", "#00d4ff", 40, 130);
-
-// Set tab-chat pane to flex when active
-document.getElementById("pane-chat").style.display = "none";
-</script>
+    function updateVitals(v) {
+      if(v.ecg !== undefined) { ecgData.push(v.ecg); if(ecgData.length>MAX_POINTS) ecgData.shift(); drawWave(ecgCtx,ecgData,"#00e676"); }
+      if(v.ppg !== undefined) { ppgData.push(v.ppg); if(ppgData.length>MAX_POINTS) ppgData.shift(); drawWave(ppgCtx,ppgData,"#00d4ff"); }
+      if(v.hr  !== undefined) document.getElementById("vHR").textContent   = v.hr   > 0 ? v.hr   : "--";
+      if(v.rr  !== undefined) document.getElementById("vRR").textContent   = v.rr   > 0 ? v.rr   : "--";
+      if(v.spo2!== undefined) document.getElementById("vSPO2").textContent = v.spo2 > 0 ? v.spo2 : "--";
+      if(v.temp!== undefined) document.getElementById("vTEMP").textContent = v.temp > 0 ? v.temp : "--";
+      const mh=document.getElementById("mini-hr");   if(mh) mh.textContent  = v.hr>0?v.hr:"--";
+      const mr=document.getElementById("mini-rr");   if(mr) mr.textContent  = v.rr>0?v.rr:"--";
+      const ms=document.getElementById("mini-spo2"); if(ms) ms.textContent  = v.spo2>0?v.spo2:"--";
+    }
+  </script>
 </body>
 </html>
 """
@@ -1866,11 +1014,9 @@ async def health():
 async def vitals(room: str = "default"):
     """Server-Sent Events stream of simulated patient vitals."""
     async def event_generator():
-        t = 0.0
         while True:
-            sample = generate_vital_sample(t, room)
+            sample = generate_vital_sample(time.time(), room)
             yield f"data: {json.dumps(sample)}\n\n"
-            t += 0.08
             await asyncio.sleep(0.08)
 
     return StreamingResponse(
@@ -1886,6 +1032,40 @@ async def set_vitals_profile(req: VitalsProfileRequest):
         raise HTTPException(status_code=400, detail=f"Unknown profile. Choose from: {list(PROFILES.keys())}")
     vitals_profile[req.room] = req.profile
     return {"ok": True, "room": req.room, "profile": req.profile}
+
+
+@app.post("/request-join")
+async def request_join(req: JoinRequest):
+    import os
+    req_id = os.urandom(8).hex()
+    # AUTO-ADMIT everyone immediately — kiosk mode.
+    # The doctor joins via the ngrok link; the patient is at the physical kiosk.
+    # No need to make anyone wait at the door.
+    admitted[req_id] = True
+    if not req.is_host:
+        # Still log to waiting room so doctor can see who joined
+        if req.room not in waiting_room:
+            waiting_room[req.room] = []
+        waiting_room[req.room].append({"id": req_id, "name": req.name, "details": req.details})
+    return {"id": req_id}
+
+
+@app.get("/join-status/{req_id}")
+async def join_status(req_id: str):
+    return {"admitted": admitted.get(req_id, False)}
+
+
+@app.get("/waiting-room/{room}")
+async def get_waiting_room(room: str):
+    return waiting_room.get(room, [])
+
+
+@app.post("/admit")
+async def admit_user(req: AdmitRequest):
+    admitted[req.req_id] = True
+    if req.room in waiting_room:
+        waiting_room[req.room] = [u for u in waiting_room[req.room] if u["id"] != req.req_id]
+    return {"success": True}
 
 
 @app.post("/token")
@@ -1992,6 +1172,15 @@ if __name__ == "__main__":
 
     is_cloud = os.getenv("RAILWAY_ENVIRONMENT") or os.getenv("RENDER") or os.getenv("FLY_APP_NAME")
 
+    # Detect local SSL certs
+    cert_file = os.path.join(os.path.dirname(__file__), "cert.pem")
+    key_file  = os.path.join(os.path.dirname(__file__), "key.pem")
+    # Disable local SSL entirely. Chromium treats 127.0.0.1 as a Secure Context over HTTP.
+    # Self-signed certs actually break Chromium's camera/mic permissions and EventSource.
+    use_ssl = False
+
+    scheme = "https" if use_ssl else "http"
+
     print("\n" + "="*55)
     print("  MediConnect Telemedicine Server")
     print("="*55)
@@ -1999,11 +1188,17 @@ if __name__ == "__main__":
         print("  Running on CLOUD — HTTPS provided by platform")
         print(f"  PORT : {PORT}")
     else:
-        print(f"  This PC       : http://localhost:{PORT}")
-        print(f"  Other devices : http://{lan_ip}:{PORT}")
+        print(f"  This PC       : {scheme}://localhost:{PORT}")
+        print(f"  Other devices : {scheme}://{lan_ip}:{PORT}")
+        if use_ssl:
+            print("  SSL           : cert.pem / key.pem")
         print()
         print("  NOTE: For cross-location access deploy to Railway.")
         print("  See DEPLOY.md for instructions.")
     print("="*55 + "\n")
 
-    uvicorn.run(app, host=HOST, port=PORT)
+    if not is_cloud:
+        threading.Thread(target=start_public_tunnel, args=(PORT, use_ssl), daemon=True).start()
+
+    ssl_kwargs = {"ssl_certfile": cert_file, "ssl_keyfile": key_file} if use_ssl else {}
+    uvicorn.run(app, host=HOST, port=PORT, **ssl_kwargs)
